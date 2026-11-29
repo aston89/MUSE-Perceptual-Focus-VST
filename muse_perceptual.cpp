@@ -1,5 +1,5 @@
 /*
- * MUSE Perceptual Focus v1.3.3 (FTZ/DAZ denormal protection, AVX1, block-batched stereo workers, parallel CSR decisions, unified worker priority)
+ * MUSE Perceptual Focus v1.3.4 (FTZ/DAZ denormal protection, AVX1, block-batched stereo workers, parallel CSR decisions, unified worker priority)
  * Real-time, subtractive, preference-guided self-masking processor.
  * Build the baseline source normally. Compile this same file once more with
  * /DMUSE_AVX_KERNEL /arch:AVX to produce the optional AVX1 kernel object.
@@ -183,6 +183,9 @@ inline float clampf(float x, float lo, float hi) noexcept {
     if (!std::isfinite(x)) return lo;
     return std::max(lo, std::min(hi, x));
 }
+inline float normalizeLinear(double v, double lo, double hi) noexcept {
+    return static_cast<float>(clamp((v - lo) / (hi - lo), 0.0, 1.0));
+}
 inline double logistic(double x) noexcept {
     x = clamp(x, -40.0, 40.0);
     return 1.0 / (1.0 + std::exp(-x));
@@ -242,6 +245,18 @@ inline int resolutionModeFromBandCount(double requestedBands) noexcept {
         if (distance < bestDistance) { bestDistance = distance; bestMode = mode; }
     }
     return bestMode;
+}
+
+inline bool normalizeParameterEditorValue(std::size_t index, double value,
+                                          float& normalized) noexcept {
+    if (index >= 15 || !std::isfinite(value)) return false;
+    if (index == 3) normalized = normalizeLinear(value, 0.0, 9.0);
+    else if (index == 10) normalized = normalizeLinear(value, 0.35, 4.0);
+    else if (index == 12)
+        normalized = resolutionToNormalized(resolutionModeFromBandCount(value));
+    else if (index == 14) normalized = normalizeLinear(value, 250.0, 1500.0);
+    else normalized = static_cast<float>(std::clamp(value, 0.0, 100.0) / 100.0);
+    return true;
 }
 
 struct Parameters {
@@ -1414,6 +1429,18 @@ int main() {
           resolutionModeFromBandCount(128.0) == 2 && resolutionModeFromBandCount(256.0) == 3 &&
           resolutionModeFromBandCount(512.0) == 4,
           "numeric resolution entry snaps to all five supported band counts");
+    float editorNormalized = 0.0f;
+    check(normalizeParameterEditorValue(0, 50.0, editorNormalized) &&
+          std::abs(editorNormalized - 0.5f) < 1.0e-6f,
+          "editing 50 percent keeps the intended parameter value");
+    check(normalizeParameterEditorValue(13, 37.5, editorNormalized) &&
+          std::abs(editorNormalized - 0.375f) < 1.0e-6f,
+          "percentage editor preserves fractional values");
+    check(normalizeParameterEditorValue(12, 256.0, editorNormalized) &&
+          std::abs(editorNormalized - 0.75f) < 1.0e-6f,
+          "resolution editor snaps to the requested band count");
+    check(!normalizeParameterEditorValue(15, 50.0, editorNormalized),
+          "worker priority editor rejects numeric input");
     check(Parameters{}.stereoLink == 0.0, "Stereo Link factory default is independent (0%)");
     check(std::abs(Parameters{}.detectorRateHz - 1000.0) < 1.0e-9,
           "detector refresh factory default is 1000 Hz");
@@ -1985,10 +2012,6 @@ inline float clamp01f(float x) noexcept {
 inline double denormalize(double n, double lo, double hi) noexcept {
     return lo + static_cast<double>(clamp01f(static_cast<float>(n))) * (hi - lo);
 }
-inline float normalizeLinear(double v, double lo, double hi) noexcept {
-    return static_cast<float>(clamp((v - lo) / (hi - lo), 0.0, 1.0));
-}
-
 void copyVstString(void* destination, std::size_t capacity, const char* source) noexcept {
     if (destination == nullptr || capacity == 0) return;
     auto* out = static_cast<char*>(destination);
@@ -2395,7 +2418,7 @@ private:
         HWND old = editorWindow_.load(std::memory_order_acquire);
         if (old != nullptr && IsWindow(old)) return true;
         if (!registerEditorClass()) return false;
-        HWND w = CreateWindowExW(0, kEditorClassName, L"MUSE Perceptual Focus v1.3.3",
+        HWND w = CreateWindowExW(0, kEditorClassName, L"MUSE Perceptual Focus v1.3.2",
             WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
             0, 0, kEditorWidth, kEditorHeight, parent, nullptr, gModuleInstance, this);
         if (w == nullptr) return false;
@@ -2530,14 +2553,8 @@ private:
         }
     }
     void setFromEditorValue(std::size_t i, double value) noexcept {
-        if (i >= kParameterCount || !std::isfinite(value)) return;
         float normalized = 0.0f;
-        if (i == 3) normalized = normalizeLinear(std::clamp(value, 0.0, 9.0), 0.0, 9.0);
-        else if (i == 10) normalized = normalizeLinear(std::clamp(value, 0.35, 4.0), 0.35, 4.0);
-        else if (i == 12) {
-            const int mode = resolutionModeFromBandCount(value);
-            normalized = resolutionToNormalized(mode);
-        } else if (i == 14) normalized = normalizeLinear(std::clamp(value, 250.0, 1500.0), 250.0, 1500.0);
+        if (!normalizeParameterEditorValue(i, value, normalized)) return;
         parameters_[i].store(normalized, std::memory_order_release);
         if (i == 12 && sliders_[i] != nullptr)
             SendMessageW(sliders_[i], TBM_SETPOS, TRUE,
@@ -2572,10 +2589,14 @@ private:
             syncControls();
             return;
         }
-        for (wchar_t* c = buffer; *c != L'\0'; ++c) if (*c == L',') *c = L'.';
+        wchar_t* begin = buffer;
+        while (*begin == L' ' || *begin == L'\t') ++begin;
+        for (wchar_t* c = begin; *c != L'\0'; ++c) if (*c == L',') *c = L'.';
         wchar_t* end = nullptr;
-        const double value = std::wcstod(buffer, &end);
-        if (end == buffer || !std::isfinite(value)) {
+        const double value = std::wcstod(begin, &end);
+        while (*end == L' ' || *end == L'\t') ++end;
+        if (end == begin || *end != L'\0' || !std::isfinite(value)) {
+            MessageBeep(MB_ICONWARNING);
             syncControls();
             return;
         }
@@ -2718,6 +2739,11 @@ private:
             const int notification = HIWORD(wp);
             if (id == kEditorPresetButtonId && notification == BN_CLICKED) {
                 self->showPresetMenu(w); return 0;
+            }
+            if (notification == EN_SETFOCUS && id >= kEditorSliderIdBase + 100 &&
+                id < kEditorSliderIdBase + 100 + static_cast<int>(kParameterCount)) {
+                SendMessageW(reinterpret_cast<HWND>(lp), EM_SETSEL, 0, -1);
+                return 0;
             }
             if (notification == EN_KILLFOCUS && id >= kEditorSliderIdBase + 100 &&
                 id < kEditorSliderIdBase + 100 + static_cast<int>(kParameterCount)) {
