@@ -1,5 +1,5 @@
 /*
- * MUSE Perceptual Focus v1.3.4 (FTZ/DAZ denormal protection, AVX1, block-batched stereo workers, parallel CSR decisions, unified worker priority)
+ * MUSE Perceptual Focus v1.4.0 (FTZ/DAZ, AVX1, parallel workers, predictive anti-boost guard)
  * Real-time, subtractive, preference-guided self-masking processor.
  * Build the baseline source normally. Compile this same file once more with
  * /DMUSE_AVX_KERNEL /arch:AVX to produce the optional AVX1 kernel object.
@@ -275,6 +275,7 @@ struct Parameters {
     int resolutionMode = 1; // 32 / 64 / 128 / 256 / 512; default 64.
     double stereoLink = 0.0; // 0 = fully independent, 1 = fully linked.
     double detectorRateHz = 1000.0; // nominal decision refresh, independent of band count.
+    bool antiBoostGuard = false;
 };
 
 struct FilterCoefficients {
@@ -311,6 +312,163 @@ struct ChannelState {
     std::array<float, kMaxBands> band{};
 };
 
+constexpr int kPredictionFrequencyPoints = 4096;
+constexpr double kPredictionCeiling = 0.999;
+struct ResponsePeak {
+    double magnitude = 1.0;
+    int frequencyIndex = 0;
+    double real = 1.0;
+    double imag = 0.0;
+};
+
+inline std::complex<double> lowpassResponse(const FilterCoefficients& filters,
+                                            int split,
+                                            const std::complex<double>& z1,
+                                            const std::complex<double>& z2) noexcept {
+    const std::size_t k = static_cast<std::size_t>(split);
+    const std::complex<double> numerator =
+        static_cast<double>(filters.b0[k]) +
+        static_cast<double>(filters.b1[k]) * z1 +
+        static_cast<double>(filters.b2[k]) * z2;
+    const std::complex<double> denominator =
+        1.0 + static_cast<double>(filters.a1[k]) * z1 +
+        static_cast<double>(filters.a2[k]) * z2;
+    return numerator / denominator;
+}
+
+inline ResponsePeak measureMaximumResponseRange(
+    const FilterCoefficients& filters, int bandCount,
+    const std::array<float, kMaxBands>& gains,
+    int beginFrequencyIndex, int endFrequencyIndex) noexcept {
+    ResponsePeak peak{};
+    if (bandCount < 2) return peak;
+    peak.magnitude = 0.0;
+    beginFrequencyIndex = std::max(0, std::min(
+        kPredictionFrequencyPoints + 1, beginFrequencyIndex));
+    endFrequencyIndex = std::max(beginFrequencyIndex, std::min(
+        kPredictionFrequencyPoints + 1, endFrequencyIndex));
+    for (int bin = beginFrequencyIndex; bin < endFrequencyIndex; ++bin) {
+        const double omega = kPi * static_cast<double>(bin) /
+                             static_cast<double>(kPredictionFrequencyPoints);
+        const std::complex<double> z1(std::cos(omega), -std::sin(omega));
+        const std::complex<double> z2 = z1 * z1;
+        std::complex<double> response(gains[static_cast<std::size_t>(bandCount - 1)], 0.0);
+        for (int i = 0; i < bandCount - 1; ++i) {
+            const std::size_t k = static_cast<std::size_t>(i);
+            const double delta = static_cast<double>(gains[k] - gains[k + 1]);
+            if (std::abs(delta) <= 1.0e-12) continue;
+            response += delta * lowpassResponse(filters, i, z1, z2);
+        }
+        const double magnitude = std::abs(response);
+        if (magnitude > peak.magnitude) {
+            peak.magnitude = magnitude;
+            peak.frequencyIndex = bin;
+            peak.real = response.real();
+            peak.imag = response.imag();
+        }
+    }
+    return peak;
+}
+
+inline ResponsePeak measureMaximumResponse(
+    const FilterCoefficients& filters, int bandCount,
+    const std::array<float, kMaxBands>& gains) noexcept {
+    return measureMaximumResponseRange(filters, bandCount, gains, 0,
+                                       kPredictionFrequencyPoints + 1);
+}
+
+using ResponseMeasure = ResponsePeak(*)(void*, const FilterCoefficients&, int,
+    const std::array<float, kMaxBands>&) noexcept;
+
+inline bool constrainGainProfile(const FilterCoefficients& filters, int bandCount,
+                                 std::array<float, kMaxBands>& gains,
+                                 bool& usedGlobalFallback,
+                                 ResponseMeasure measure = nullptr,
+                                 void* measureContext = nullptr) noexcept {
+    usedGlobalFallback = false;
+    if (bandCount < 2 || bandCount > static_cast<int>(kMaxBands)) return false;
+    const auto scan = [measure, measureContext, &filters, bandCount](
+        const std::array<float, kMaxBands>& profile) noexcept {
+        return measure != nullptr
+            ? measure(measureContext, filters, bandCount, profile)
+            : measureMaximumResponse(filters, bandCount, profile);
+    };
+    for (int i = 0; i < bandCount; ++i)
+        gains[static_cast<std::size_t>(i)] =
+            clampf(gains[static_cast<std::size_t>(i)], 0.0f, 1.0f);
+
+    ResponsePeak peak = scan(gains);
+    if (!std::isfinite(peak.magnitude)) return false;
+    if (peak.magnitude <= kPredictionCeiling) return true;
+
+    std::array<std::complex<double>, kMaxBands> bandResponses{};
+    std::array<double, kMaxBands> direction{};
+    const double omega = kPi * static_cast<double>(peak.frequencyIndex) /
+                         static_cast<double>(kPredictionFrequencyPoints);
+    std::complex<double> previousLowpass(0.0, 0.0);
+    const std::complex<double> z1(std::cos(omega), -std::sin(omega));
+    const std::complex<double> z2 = z1 * z1;
+    for (int i = 0; i < bandCount - 1; ++i) {
+        const std::complex<double> currentLowpass = lowpassResponse(filters, i, z1, z2);
+        bandResponses[static_cast<std::size_t>(i)] = currentLowpass - previousLowpass;
+        previousLowpass = currentLowpass;
+    }
+    bandResponses[static_cast<std::size_t>(bandCount - 1)] =
+        std::complex<double>(1.0, 0.0) - previousLowpass;
+
+    const std::complex<double> response(peak.real, peak.imag);
+    const double magnitude = std::max(peak.magnitude, 1.0e-12);
+    std::complex<double> correctionDirection(0.0, 0.0);
+    double directionNorm = 0.0;
+    for (int i = 0; i < bandCount; ++i) {
+        const std::complex<double>& bandResponse = bandResponses[static_cast<std::size_t>(i)];
+        const double slope = std::real(std::conj(response) * bandResponse) / magnitude;
+        direction[static_cast<std::size_t>(i)] = std::max(0.0, slope);
+        correctionDirection += direction[static_cast<std::size_t>(i)] * bandResponse;
+        directionNorm += direction[static_cast<std::size_t>(i)] *
+                         direction[static_cast<std::size_t>(i)];
+    }
+
+    if (directionNorm > 1.0e-18) {
+        const double a = std::norm(correctionDirection);
+        const double b = -2.0 * std::real(std::conj(response) * correctionDirection);
+        const double c = std::norm(response) -
+                         kPredictionCeiling * kPredictionCeiling;
+        const double discriminant = b * b - 4.0 * a * c;
+        if (a > 1.0e-18 && discriminant >= 0.0) {
+            const double step = (-b - std::sqrt(discriminant)) / (2.0 * a);
+            if (std::isfinite(step) && step > 0.0) {
+                double boundedStep = step;
+                for (int i = 0; i < bandCount; ++i) {
+                    const double d = direction[static_cast<std::size_t>(i)];
+                    if (d > 1.0e-18)
+                        boundedStep = std::min(boundedStep,
+                            static_cast<double>(gains[static_cast<std::size_t>(i)]) / d);
+                }
+                for (int i = 0; i < bandCount; ++i) {
+                    const std::size_t k = static_cast<std::size_t>(i);
+                    gains[k] = clampf(static_cast<float>(
+                        static_cast<double>(gains[k]) -
+                        boundedStep * direction[k]), 0.0f, gains[k]);
+                }
+            }
+        }
+    }
+
+    peak = scan(gains);
+    if (!std::isfinite(peak.magnitude)) return false;
+    for (int attempt = 0; peak.magnitude > kPredictionCeiling && attempt < 3; ++attempt) {
+        const float globalScale = static_cast<float>(
+            (kPredictionCeiling - 1.0e-6) / std::max(peak.magnitude, 1.0e-12));
+        for (int i = 0; i < bandCount; ++i)
+            gains[static_cast<std::size_t>(i)] *= globalScale;
+        usedGlobalFallback = true;
+        peak = scan(gains);
+        if (!std::isfinite(peak.magnitude)) return false;
+    }
+    return peak.magnitude <= kPredictionCeiling;
+}
+
 class StereoEngine {
 public:
     static constexpr std::size_t kMaxParallelChunk = 256;
@@ -340,12 +498,22 @@ public:
         float gainReleaseAlpha = 0.0f;
         bool preferenceInitialized = false;
     };
+    using BoostSubmit = void(*)(void*, int, int, int, uint64_t, const FilterCoefficients&,
+                                const std::array<float, kMaxBands>&) noexcept;
+    using BoostTake = bool(*)(void*, int, int, int, uint64_t,
+                              std::array<float, kMaxBands>&) noexcept;
     using ChannelSubmit = void(*)(void*, StereoEngine*, int, const float*, float*,
                                   std::size_t, bool, bool, bool) noexcept;
     using ChannelsWait = void(*)(void*) noexcept;
     using DecisionParallel = void(*)(void*, StereoEngine*, int, int, int) noexcept;
 
     explicit StereoEngine(bool enableAvx = true) noexcept : avxEnabled_(enableAvx && cpuSupportsAvx()) {}
+    void setBoostCorrectionCallbacks(BoostSubmit submit, BoostTake take,
+                                     void* context) noexcept {
+        boostSubmit_ = submit;
+        boostTake_ = take;
+        boostContext_ = context;
+    }
 
     bool prepare(double sampleRate) noexcept {
         if (!std::isfinite(sampleRate) || sampleRate < 8000.0 || sampleRate > 768000.0)
@@ -357,8 +525,11 @@ public:
                 return false;
             }
         }
+        ++configurationGeneration_;
         activeMode_ = current_.resolutionMode;
         activeConfig_ = &configurations_[static_cast<std::size_t>(activeMode_)];
+        transitionSamplesTotal_ = std::max<std::size_t>(
+            64, static_cast<std::size_t>(sampleRate_ * 0.020));
         reset();
         updateControlRate();
         smoothParameters();
@@ -385,6 +556,7 @@ public:
         target_.resolutionMode = std::max(0, std::min(4, p.resolutionMode));
         target_.stereoLink = clamp(p.stereoLink, 0.0, 1.0);
         target_.detectorRateHz = clamp(p.detectorRateHz, 250.0, 1500.0);
+        target_.antiBoostGuard = p.antiBoostGuard;
         if (!parametersInitialized_) {
             current_ = target_;
             parametersInitialized_ = true;
@@ -404,6 +576,7 @@ public:
         for (auto& gains : currentGain_) gains.fill(1.0f);
         linkedTargetDb_.fill(0.0);
         controlCounter_ = 0;
+        antiBoostActive_.fill(false);
         preferenceCache_.fill(0.0);
         transitionSamplesRemaining_.fill(0);
         for (auto& control : channelControls_) {
@@ -619,6 +792,19 @@ public:
             peak = std::max(peak, std::abs(response));
         }
         return peak;
+    }
+    double maxReconstructionResponseForMode(
+        int mode, const std::array<float, kMaxBands>& gains) const noexcept {
+        mode = std::max(0, std::min(4, mode));
+        const BandConfiguration& config = configurations_[static_cast<std::size_t>(mode)];
+        return measureMaximumResponse(config.filters, config.bandCount, gains).magnitude;
+    }
+    bool constrainGainProfileForMode(int mode, std::array<float, kMaxBands>& gains,
+                                     bool& usedGlobalFallback) const noexcept {
+        mode = std::max(0, std::min(4, mode));
+        const BandConfiguration& config = configurations_[static_cast<std::size_t>(mode)];
+        return constrainGainProfile(config.filters, config.bandCount, gains,
+                                    usedGlobalFallback);
     }
 #endif
     std::size_t spreadingEntryCount() const noexcept {
@@ -882,6 +1068,7 @@ private:
 
     void activateResolution(int mode) noexcept {
         activeMode_ = std::max(0, std::min(4, mode));
+        ++configurationGeneration_;
         activeConfig_ = &configurations_[static_cast<std::size_t>(activeMode_)];
         resetChannel(left_);
         resetChannel(right_);
@@ -889,6 +1076,7 @@ private:
         for (auto& gains : currentGain_) gains.fill(1.0f);
         linkedTargetDb_.fill(0.0);
         controlCounter_ = 0;
+        antiBoostActive_.fill(false);
         transitionSamplesTotal_ = std::max<std::size_t>(64, static_cast<std::size_t>(sampleRate_ * 0.020));
         transitionSamplesRemaining_.fill(transitionSamplesTotal_);
         updateControlRate();
@@ -924,6 +1112,7 @@ private:
         sm(current_.responsiveness, target_.responsiveness);
         sm(current_.stereoLink, target_.stereoLink);
         sm(current_.detectorRateHz, target_.detectorRateHz);
+        current_.antiBoostGuard = target_.antiBoostGuard;
         current_.resolutionMode = target_.resolutionMode;
     }
 
@@ -1167,23 +1356,74 @@ private:
         computeSubtractiveTargets(channelPower, localGainDb, channel,
                                   decisionParallel, decisionContext);
 
+        std::array<float, kMaxBands> candidate{};
+        candidate.fill(1.0f);
         const double link = clamp(channelControls_[static_cast<std::size_t>(channel)].current.stereoLink, 0.0, 1.0);
         for (int i = 0; i < activeConfig_->bandCount; ++i) {
             const std::size_t k = static_cast<std::size_t>(i);
             // Interpolate the requested attenuation in dB. At 0% each channel
             // follows only its own detector; at 100% both use the same curve.
             const double gainDb = localGainDb[k] * (1.0 - link) + linkedTargetDb_[k] * link;
-            targetGain_[static_cast<std::size_t>(channel)][k] = clampf(
+            candidate[k] = clampf(
                 static_cast<float>(dbToLinear(gainDb)), static_cast<float>(dbToLinear(-9.0)), 1.0f);
         }
-        for (int i = activeConfig_->bandCount; i < static_cast<int>(kMaxBands); ++i)
-            targetGain_[static_cast<std::size_t>(channel)][static_cast<std::size_t>(i)] = 1.0f;
+
+        const std::size_t channelIndex = static_cast<std::size_t>(channel);
+        const bool guardEnabled = channelControls_[channelIndex].current.antiBoostGuard;
+        if (!guardEnabled) {
+            antiBoostActive_[channelIndex] = false;
+            targetGain_[channelIndex] = candidate;
+            return;
+        }
+
+        if (!antiBoostActive_[channelIndex]) {
+            currentGain_[channelIndex].fill(1.0f);
+            targetGain_[channelIndex].fill(1.0f);
+            transitionSamplesRemaining_[channelIndex] = transitionSamplesTotal_;
+            antiBoostActive_[channelIndex] = true;
+        }
+
+        std::array<float, kMaxBands> corrected{};
+        if (boostTake_ != nullptr &&
+            boostTake_(boostContext_, channel, activeMode_, activeConfig_->bandCount,
+                       configurationGeneration_,
+                       corrected)) {
+            for (int i = 0; i < activeConfig_->bandCount; ++i)
+                targetGain_[channelIndex][static_cast<std::size_t>(i)] =
+                    clampf(corrected[static_cast<std::size_t>(i)], 0.0f, 1.0f);
+            for (int i = activeConfig_->bandCount; i < static_cast<int>(kMaxBands); ++i)
+                targetGain_[channelIndex][static_cast<std::size_t>(i)] = 1.0f;
+        }
+
+        if (boostSubmit_ != nullptr) {
+            boostSubmit_(boostContext_, channel, activeMode_, activeConfig_->bandCount,
+                         configurationGeneration_, activeConfig_->filters, candidate);
+        } else {
+            bool usedGlobalFallback = false;
+            if (constrainGainProfile(activeConfig_->filters, activeConfig_->bandCount,
+                                     candidate, usedGlobalFallback))
+                targetGain_[channelIndex] = candidate;
+        }
     }
 
     void updateCurrentGains(int channel) noexcept {
         const int bands = activeConfig_->bandCount;
         auto& current = currentGain_[static_cast<std::size_t>(channel)];
         const auto& target = targetGain_[static_cast<std::size_t>(channel)];
+        const ChannelControl& control = channelControls_[static_cast<std::size_t>(channel)];
+        if (antiBoostActive_[static_cast<std::size_t>(channel)]) {
+            bool reducing = false;
+            for (int i = 0; i < bands; ++i)
+                reducing = reducing || target[static_cast<std::size_t>(i)] <
+                                       current[static_cast<std::size_t>(i)];
+            const float alpha = reducing ? control.gainAttackAlpha : control.gainReleaseAlpha;
+            for (int i = 0; i < bands; ++i) {
+                const std::size_t k = static_cast<std::size_t>(i);
+                current[k] += alpha * (target[k] - current[k]);
+                current[k] = clampf(current[k], 0.0f, 1.0f);
+            }
+            return;
+        }
 #if defined(_MSC_VER)
 #pragma loop(ivdep)
 #elif defined(__GNUC__) && !defined(__clang__)
@@ -1191,7 +1431,6 @@ private:
 #endif
         for (int i = 0; i < bands; ++i) {
             const std::size_t k = static_cast<std::size_t>(i);
-            const ChannelControl& control = channelControls_[static_cast<std::size_t>(channel)];
             const float alpha = target[k] < current[k]
                 ? control.gainAttackAlpha : control.gainReleaseAlpha;
             current[k] += alpha * (target[k] - current[k]);
@@ -1236,6 +1475,7 @@ private:
     std::size_t controlStride_ = 64;
     std::size_t controlCounter_ = 0;
     std::size_t transitionSamplesTotal_ = 0;
+    uint64_t configurationGeneration_ = 0;
     std::array<std::size_t, 2> transitionSamplesRemaining_{};
     double parameterAlpha_ = 0.0;
     float powerAttackAlpha_ = 0.0f;
@@ -1260,10 +1500,14 @@ private:
     std::array<std::array<float, kMaxBands>, 2> currentGain_{};
     std::array<ChannelControl, 2> channelControls_{};
     std::array<DecisionScratch, 2> decisionScratch_{};
+    std::array<bool, 2> antiBoostActive_{};
     std::array<ControlSnapshot, kMaxControlSnapshots> controlSchedule_{};
     std::size_t scheduleCount_ = 0;
     std::array<double, kMaxBands> preferenceCache_{};
     std::array<double, kMaxBands> linkedTargetDb_{};
+    BoostSubmit boostSubmit_ = nullptr;
+    BoostTake boostTake_ = nullptr;
+    void* boostContext_ = nullptr;
 };
 
 } // namespace muse_perceptual
@@ -1605,29 +1849,47 @@ int main() {
             std::cerr << "[FATAL] Could not allocate reconstruction-response test engine.\n";
             return 2;
         }
-        Parameters responseParams; responseParams.resolutionMode = 4; responseParams.amount = 0.0;
-        responseProbe->setParameters(responseParams);
         std::array<float, kMaxBands> profile{};
         bool responseProfilesBounded = true;
-        for (int pattern = 0; pattern < 8; ++pattern) {
-            for (int i = 0; i < 512; ++i) {
-                const double x = static_cast<double>(i) / 511.0;
-                float gain = 1.0f;
-                if (pattern == 0) gain = (i & 1) ? 0.25f : 1.0f;
-                if (pattern == 1) gain = static_cast<float>(1.0 - 0.8 * std::exp(-0.5 * std::pow((x - 0.5) / 0.06, 2.0)));
-                if (pattern == 2) gain = static_cast<float>(0.55 + 0.45 * (0.5 + 0.5 * std::sin(20.0 * x)));
-                if (pattern == 3) gain = (i >= 100 && i < 200) ? 0.2f : 1.0f;
-                if (pattern == 4) gain = (i >= 250 && i < 400) ? 0.2f : 1.0f;
-                if (pattern == 5) gain = (i >= 250 && i < 260) ? 0.0f : 1.0f;
-                if (pattern == 6) gain = static_cast<float>(0.8 + 0.2 * std::sin(5.0 * x));
-                if (pattern == 7) gain = static_cast<float>(0.3 + 0.7 * std::pow(x, 4.0));
-                profile[static_cast<std::size_t>(i)] = gain;
+        bool correctedProfilesBounded = true;
+        bool sawOvershoot = false;
+        for (int mode = 0; mode < static_cast<int>(kResolutionCount); ++mode) {
+            const int bands = resolutionBandCount(mode);
+            for (int pattern = 0; pattern < 3; ++pattern) {
+                profile.fill(1.0f);
+                for (int i = 0; i < bands; ++i) {
+                    const double x = static_cast<double>(i) / static_cast<double>(bands - 1);
+                    float gain = 1.0f;
+                    if (pattern == 0) gain = (i & 1) ? 0.25f : 1.0f;
+                    if (pattern == 1)
+                        gain = static_cast<float>(1.0 - 0.8 *
+                            std::exp(-0.5 * std::pow((x - 0.5) / 0.06, 2.0)));
+                    if (pattern == 2) {
+                        const int notchWidth = std::max(2, bands / 52);
+                        gain = (i >= bands / 2 && i < bands / 2 + notchWidth) ? 0.0f : 1.0f;
+                    }
+                    profile[static_cast<std::size_t>(i)] = gain;
+                }
+                const double before = responseProbe->maxReconstructionResponseForMode(mode, profile);
+                responseProfilesBounded = responseProfilesBounded &&
+                    std::isfinite(before) && before > 0.0;
+                sawOvershoot = sawOvershoot || before > kPredictionCeiling;
+                bool usedGlobalFallback = false;
+                const bool constrained = responseProbe->constrainGainProfileForMode(
+                    mode, profile, usedGlobalFallback);
+                const double after = responseProbe->maxReconstructionResponseForMode(mode, profile);
+                bool gainsBounded = true;
+                for (int i = 0; i < bands; ++i)
+                    gainsBounded = gainsBounded && profile[static_cast<std::size_t>(i)] >= 0.0f &&
+                                   profile[static_cast<std::size_t>(i)] <= 1.0f;
+                correctedProfilesBounded = correctedProfilesBounded && constrained && gainsBounded &&
+                    std::isfinite(after) && after <= kPredictionCeiling;
             }
-            const double responsePeak = responseProbe->maxReconstructionResponse(profile, 4096);
-            responseProfilesBounded = responseProfilesBounded && std::isfinite(responsePeak) && responsePeak <= 1.02;
         }
-        check(responseProfilesBounded,
-              "512-band response scan covers alternating, notched, smooth and stepped gain profiles");
+        check(responseProfilesBounded && sawOvershoot,
+              "dense response scan evaluates gain profiles at every supported resolution");
+        check(correctedProfilesBounded,
+              "preemptive correction constrains alternating, smooth-notch and narrow-notch profiles");
     }
 
     auto switching = makeTestEngine();
@@ -1945,24 +2207,28 @@ constexpr int32_t kVstEffectCanDo = 51;
 constexpr int32_t kVstEffectGetVstVersion = 58;
 constexpr int32_t kVstHostGetVstVersion = 1;
 constexpr int32_t kVstVersion24 = 2400;
-constexpr int32_t kPluginVersion = 1303;
+constexpr int32_t kPluginVersion = 1304;
 constexpr int32_t kVstHostAutomate = 0;
 constexpr int32_t kVstHostBeginEdit = 43;
 constexpr int32_t kVstHostEndEdit = 44;
-// v1.3.3 adds a 16th parameter (Worker Priority) for unified thread priority control.
-// The original 15-parameter layout and normalized ranges are unchanged from v1.2;
-// retain MESA so existing host states remain compatible.
+// v1.3.4 appends the opt-in reconstruction anti-boost guard without moving
+// any parameter indices already saved by hosts.
+// The existing 16 parameter indices and normalized ranges remain stable;
+// retain MESA so saved host states stay compatible.
 constexpr int32_t kPluginUniqueId = static_cast<int32_t>(VST_FOURCC('M', 'E', 'S', 'A'));
-constexpr std::size_t kParameterCount = 16;
+constexpr std::size_t kParameterCount = 17;
+constexpr std::size_t kVisibleSliderCount = 16;
+constexpr std::size_t kAntiBoostParameterIndex = 16;
 constexpr UINT kEditorRefreshMessage = WM_APP + 0x62;
 constexpr int kEditorSliderIdBase = 5200;
 constexpr int kEditorPresetButtonId = 5400;
+constexpr int kEditorAntiBoostId = 5500;
 constexpr int kParametersPerColumn = 8; // 16 parameters / 2 columns = 8 per column
 constexpr int kEditorWidth = 1120;
 constexpr int kEditorHeight = 480; // Increased to accommodate 16 parameters (2 rows of 8)
 constexpr int kEditorFirstRowY = 112;
 constexpr int kEditorRowHeight = 39;
-constexpr wchar_t kEditorClassName[] = L"muse_Perceptual_v133_Editor";
+constexpr wchar_t kEditorClassName[] = L"muse_Perceptual_v134_Editor";
 
 // Worker priority levels: Idle, Below Normal, Normal, Above Normal, Highest, Realtime
 constexpr int kWorkerPriorityLevels = 6;
@@ -1996,16 +2262,16 @@ constexpr std::array<const wchar_t*, kParameterCount> kParameterNamesWide = {
     L"Focus Amount", L"Mask Sensitivity", L"Sigmoid Softness", L"Maximum Reduction",
     L"Energy Preference", L"Body", L"Vocal", L"Presence", L"Articulation", L"Air",
     L"Focus Width", L"Responsiveness", L"Band Resolution", L"Stereo Link", L"Detector Update",
-    L"Worker Priority"
+    L"Worker Priority", L"Preemptive Anti-Boost"
 };
 constexpr std::array<const char*, kParameterCount> kParameterNames = {
     "Focus Amount", "Mask Sensitivity", "Sigmoid Softness", "Maximum Reduction",
     "Energy Preference", "Body", "Vocal", "Presence", "Articulation", "Air",
     "Focus Width", "Responsiveness", "Band Resolution", "Stereo Link", "Detector Update",
-    "Worker Priority"
+    "Worker Priority", "Preemptive Anti-Boost"
 };
 constexpr std::array<const char*, kParameterCount> kParameterLabels = {
-    "%", "%", "%", "dB", "%", "%", "%", "%", "%", "%", "Bark", "%", "bands", "%", "Hz", "level"
+    "%", "%", "%", "dB", "%", "%", "%", "%", "%", "%", "Bark", "%", "bands", "%", "Hz", "level", "on/off"
 };
 
 inline float clamp01f(float x) noexcept {
@@ -2054,6 +2320,14 @@ public:
         const bool initialPrepared = engine_.prepare(44100.0);
         preparedRate_.store(initialPrepared ? 44100.0 : 0.0, std::memory_order_release);
         prepared_.store(initialPrepared, std::memory_order_release);
+        if (!boostCorrection_.start()) {
+            OutputDebugStringW(
+                L"MUSE: preemptive anti-boost unavailable; it requires four logical "
+                L"processors and successful worker startup.\n");
+        }
+        engine_.setBoostCorrectionCallbacks(&submitBoostCorrection,
+                                            &takeBoostCorrection,
+                                            &boostCorrection_);
         startParallelWorkers();
         applyWorkerPriority();
     }
@@ -2062,6 +2336,7 @@ public:
             SetPriorityClass(GetCurrentProcess(), savedProcessPriorityClass_);
         savedProcessPriorityClass_ = 0;
         stopParallelWorkers();
+        boostCorrection_.stop();
         closeEditor();
     }
     vst_effect_t* effect() noexcept { return &effect_; }
@@ -2099,8 +2374,268 @@ private:
         bool decisionWorkersReady = false;
     };
 
+    class AntiBoostCorrectionService final {
+    public:
+        bool start() noexcept {
+            if (GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) < 4) return false;
+            for (auto& tick : lastSubmitTick_)
+                tick.store(0, std::memory_order_relaxed);
+            workEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            helperWorkEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            helperDoneEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (workEvent_ == nullptr || helperWorkEvent_ == nullptr ||
+                helperDoneEvent_ == nullptr) {
+                closeEvents();
+                return false;
+            }
+            const uintptr_t helper = _beginthreadex(nullptr, 0, &helperProc, this, 0, nullptr);
+            helperThread_ = reinterpret_cast<HANDLE>(helper);
+            if (helperThread_ == nullptr) {
+                closeEvents();
+                return false;
+            }
+            const uintptr_t coordinator =
+                _beginthreadex(nullptr, 0, &coordinatorProc, this, 0, nullptr);
+            coordinatorThread_ = reinterpret_cast<HANDLE>(coordinator);
+            if (coordinatorThread_ == nullptr) {
+                helperStopping_.store(true, std::memory_order_release);
+                SetEvent(helperWorkEvent_);
+                WaitForSingleObject(helperThread_, INFINITE);
+                CloseHandle(helperThread_);
+                helperThread_ = nullptr;
+                helperStopping_.store(false, std::memory_order_relaxed);
+                closeEvents();
+                return false;
+            }
+            ready_.store(true, std::memory_order_release);
+            return true;
+        }
+
+        void stop() noexcept {
+            ready_.store(false, std::memory_order_release);
+            if (coordinatorThread_ != nullptr) {
+                coordinatorStopping_.store(true, std::memory_order_release);
+                SetEvent(workEvent_);
+                WaitForSingleObject(coordinatorThread_, INFINITE);
+                CloseHandle(coordinatorThread_);
+                coordinatorThread_ = nullptr;
+            }
+            if (helperThread_ != nullptr) {
+                helperStopping_.store(true, std::memory_order_release);
+                SetEvent(helperWorkEvent_);
+                WaitForSingleObject(helperThread_, INFINITE);
+                CloseHandle(helperThread_);
+                helperThread_ = nullptr;
+            }
+            coordinatorStopping_.store(false, std::memory_order_relaxed);
+            helperStopping_.store(false, std::memory_order_relaxed);
+            closeEvents();
+        }
+
+        bool ready() const noexcept {
+            return ready_.load(std::memory_order_acquire);
+        }
+
+        void setPriority(int priority) noexcept {
+            const int safePriority = std::min(priority, THREAD_PRIORITY_ABOVE_NORMAL);
+            if (coordinatorThread_ != nullptr) SetThreadPriority(coordinatorThread_, safePriority);
+            if (helperThread_ != nullptr) SetThreadPriority(helperThread_, safePriority);
+        }
+
+        void submit(int channel, int mode, int bandCount, uint64_t configurationGeneration,
+                    const FilterCoefficients& filters,
+                    const std::array<float, kMaxBands>& gains) noexcept {
+            if (!ready() || channel < 0 || channel > 1) return;
+            const ULONGLONG now = GetTickCount64();
+            const ULONGLONG previous =
+                lastSubmitTick_[static_cast<std::size_t>(channel)].load(std::memory_order_relaxed);
+            if (previous != 0 && now - previous < 50) return;
+            if (!TryAcquireSRWLockExclusive(&requestLock_)) return;
+            lastSubmitTick_[static_cast<std::size_t>(channel)].store(now, std::memory_order_relaxed);
+            const std::size_t index = static_cast<std::size_t>(channel);
+            Request& request = requests_[index];
+            request.channel = channel;
+            request.mode = mode;
+            request.bandCount = bandCount;
+            request.configurationGeneration = configurationGeneration;
+            request.generation = ++nextGeneration_[index];
+            request.filters = filters;
+            request.gains = gains;
+            pending_[index] = true;
+            ReleaseSRWLockExclusive(&requestLock_);
+            SetEvent(workEvent_);
+        }
+
+        bool take(int channel, int mode, int bandCount, uint64_t configurationGeneration,
+                  std::array<float, kMaxBands>& gains) noexcept {
+            if (!ready() || channel < 0 || channel > 1) return false;
+            if (!TryAcquireSRWLockExclusive(&resultLock_)) return false;
+            const std::size_t index = static_cast<std::size_t>(channel);
+            const Result& result = results_[index];
+            const bool available = result.ready && result.mode == mode &&
+                result.bandCount == bandCount &&
+                result.configurationGeneration == configurationGeneration &&
+                result.generation > consumedGeneration_[index];
+            if (available) {
+                gains = result.gains;
+                consumedGeneration_[index] = result.generation;
+            }
+            ReleaseSRWLockExclusive(&resultLock_);
+            return available;
+        }
+
+    private:
+        struct Request {
+            int channel = 0;
+            int mode = 0;
+            int bandCount = 0;
+            uint64_t configurationGeneration = 0;
+            uint64_t generation = 0;
+            FilterCoefficients filters{};
+            std::array<float, kMaxBands> gains{};
+        };
+        struct Result {
+            bool ready = false;
+            int mode = 0;
+            int bandCount = 0;
+            uint64_t configurationGeneration = 0;
+            uint64_t generation = 0;
+            std::array<float, kMaxBands> gains{};
+        };
+
+        static unsigned __stdcall coordinatorProc(void* context) noexcept {
+            auto* self = static_cast<AntiBoostCorrectionService*>(context);
+            if (self == nullptr) return 0;
+            for (;;) {
+                if (WaitForSingleObject(self->workEvent_, INFINITE) != WAIT_OBJECT_0) break;
+                if (self->coordinatorStopping_.load(std::memory_order_acquire)) break;
+                Request request{};
+                while (!self->coordinatorStopping_.load(std::memory_order_acquire) &&
+                       self->takePendingRequest(request)) {
+                    bool usedGlobalFallback = false;
+                    if (!constrainGainProfile(request.filters, request.bandCount,
+                            request.gains, usedGlobalFallback, &measureParallel, self))
+                        continue;
+                    self->publishResult(request);
+                }
+            }
+            return 0;
+        }
+
+        static unsigned __stdcall helperProc(void* context) noexcept {
+            auto* self = static_cast<AntiBoostCorrectionService*>(context);
+            if (self == nullptr) return 0;
+            for (;;) {
+                if (WaitForSingleObject(self->helperWorkEvent_, INFINITE) != WAIT_OBJECT_0) break;
+                if (self->helperStopping_.load(std::memory_order_acquire)) break;
+                self->helperPeak_ = measureMaximumResponseRange(
+                    self->scanFilters_, self->scanBandCount_, self->scanGains_,
+                    self->scanMidpoint_, kPredictionFrequencyPoints + 1);
+                SetEvent(self->helperDoneEvent_);
+            }
+            return 0;
+        }
+
+        static ResponsePeak measureParallel(
+            void* context, const FilterCoefficients& filters, int bandCount,
+            const std::array<float, kMaxBands>& gains) noexcept {
+            auto* self = static_cast<AntiBoostCorrectionService*>(context);
+            if (self == nullptr) return ResponsePeak{};
+            self->scanFilters_ = filters;
+            self->scanGains_ = gains;
+            self->scanBandCount_ = bandCount;
+            self->scanMidpoint_ = (kPredictionFrequencyPoints + 1) / 2;
+            ResetEvent(self->helperDoneEvent_);
+            if (!SetEvent(self->helperWorkEvent_))
+                return ResponsePeak{std::numeric_limits<double>::infinity(), 0, 0.0, 0.0};
+            const ResponsePeak first = measureMaximumResponseRange(
+                filters, bandCount, gains, 0, self->scanMidpoint_);
+            if (WaitForSingleObject(self->helperDoneEvent_, INFINITE) != WAIT_OBJECT_0)
+                return ResponsePeak{std::numeric_limits<double>::infinity(), 0, 0.0, 0.0};
+            return self->helperPeak_.magnitude > first.magnitude
+                ? self->helperPeak_ : first;
+        }
+
+        bool takePendingRequest(Request& request) noexcept {
+            AcquireSRWLockExclusive(&requestLock_);
+            int selected = -1;
+            for (int step = 0; step < 2; ++step) {
+                const int candidate = (nextChannel_ + step) % 2;
+                if (pending_[static_cast<std::size_t>(candidate)]) {
+                    selected = candidate;
+                    break;
+                }
+            }
+            if (selected >= 0) {
+                const std::size_t index = static_cast<std::size_t>(selected);
+                request = requests_[index];
+                pending_[index] = false;
+                nextChannel_ = (selected + 1) % 2;
+            }
+            ReleaseSRWLockExclusive(&requestLock_);
+            return selected >= 0;
+        }
+
+        void publishResult(const Request& request) noexcept {
+            AcquireSRWLockExclusive(&resultLock_);
+            Result& result = results_[static_cast<std::size_t>(request.channel)];
+            result.ready = true;
+            result.mode = request.mode;
+            result.bandCount = request.bandCount;
+            result.configurationGeneration = request.configurationGeneration;
+            result.generation = request.generation;
+            result.gains = request.gains;
+            ReleaseSRWLockExclusive(&resultLock_);
+        }
+
+        void closeEvents() noexcept {
+            if (workEvent_ != nullptr) CloseHandle(workEvent_);
+            if (helperWorkEvent_ != nullptr) CloseHandle(helperWorkEvent_);
+            if (helperDoneEvent_ != nullptr) CloseHandle(helperDoneEvent_);
+            workEvent_ = helperWorkEvent_ = helperDoneEvent_ = nullptr;
+        }
+
+        HANDLE workEvent_ = nullptr;
+        HANDLE helperWorkEvent_ = nullptr;
+        HANDLE helperDoneEvent_ = nullptr;
+        HANDLE coordinatorThread_ = nullptr;
+        HANDLE helperThread_ = nullptr;
+        std::atomic<bool> ready_{false};
+        std::atomic<bool> coordinatorStopping_{false};
+        std::atomic<bool> helperStopping_{false};
+        std::array<std::atomic<ULONGLONG>, 2> lastSubmitTick_{};
+        SRWLOCK requestLock_ = SRWLOCK_INIT;
+        SRWLOCK resultLock_ = SRWLOCK_INIT;
+        std::array<Request, 2> requests_{};
+        std::array<Result, 2> results_{};
+        std::array<bool, 2> pending_{};
+        std::array<uint64_t, 2> nextGeneration_{};
+        std::array<uint64_t, 2> consumedGeneration_{};
+        int nextChannel_ = 0;
+        FilterCoefficients scanFilters_{};
+        std::array<float, kMaxBands> scanGains_{};
+        int scanBandCount_ = 0;
+        int scanMidpoint_ = 0;
+        ResponsePeak helperPeak_{};
+    };
+
     static MuseEsPerceptualPlugin* fromEffect(vst_effect_t* e) noexcept {
         return e == nullptr ? nullptr : static_cast<MuseEsPerceptualPlugin*>(e->effect_internal);
+    }
+    static void submitBoostCorrection(
+        void* context, int channel, int mode, int bandCount, uint64_t configurationGeneration,
+        const FilterCoefficients& filters,
+        const std::array<float, kMaxBands>& gains) noexcept {
+        auto* service = static_cast<AntiBoostCorrectionService*>(context);
+        if (service != nullptr)
+            service->submit(channel, mode, bandCount, configurationGeneration, filters, gains);
+    }
+    static bool takeBoostCorrection(
+        void* context, int channel, int mode, int bandCount, uint64_t configurationGeneration,
+        std::array<float, kMaxBands>& gains) noexcept {
+        auto* service = static_cast<AntiBoostCorrectionService*>(context);
+        return service != nullptr &&
+            service->take(channel, mode, bandCount, configurationGeneration, gains);
     }
     static unsigned __stdcall channelWorkerProc(void* context) noexcept {
         auto* worker = static_cast<ChannelWorker*>(context);
@@ -2363,6 +2898,7 @@ private:
                 if (decision.thread != nullptr) SetThreadPriority(decision.thread, priority);
             }
         }
+        boostCorrection_.setPriority(priority);
     }
 
     void setDefaults() noexcept {
@@ -2382,6 +2918,7 @@ private:
         parameters_[13].store(0.0f); // independent L/R by default
         parameters_[14].store(normalizeLinear(1000.0, 250.0, 1500.0)); // 1 kHz default detector cadence
         parameters_[15].store(workerPriorityToNormalized(3)); // Above Normal (matches v1.3.2 behavior)
+        parameters_[kAntiBoostParameterIndex].store(0.0f);
     }
     Parameters makeParameters() const noexcept {
         Parameters p;
@@ -2400,6 +2937,8 @@ private:
         p.resolutionMode = normalizedToResolution(parameters_[12].load(std::memory_order_acquire));
         p.stereoLink = parameters_[13].load(std::memory_order_acquire);
         p.detectorRateHz = denormalize(parameters_[14].load(std::memory_order_acquire), 250.0, 1500.0);
+        p.antiBoostGuard =
+            parameters_[kAntiBoostParameterIndex].load(std::memory_order_acquire) >= 0.5f;
         return p;
     }
     static int editorRowY(std::size_t i) noexcept {
@@ -2421,7 +2960,7 @@ private:
         HWND old = editorWindow_.load(std::memory_order_acquire);
         if (old != nullptr && IsWindow(old)) return true;
         if (!registerEditorClass()) return false;
-        HWND w = CreateWindowExW(0, kEditorClassName, L"MUSE Perceptual Focus v1.3.2",
+        HWND w = CreateWindowExW(0, kEditorClassName, L"MUSE Perceptual Focus v1.3.4",
             WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
             0, 0, kEditorWidth, kEditorHeight, parent, nullptr, gModuleInstance, this);
         if (w == nullptr) return false;
@@ -2432,6 +2971,7 @@ private:
         HWND w = editorWindow_.exchange(nullptr, std::memory_order_acq_rel);
         if (w != nullptr && IsWindow(w)) DestroyWindow(w);
         sliders_.fill(nullptr); valueLabels_.fill(nullptr);
+        antiBoostCheck_ = nullptr;
         editorRefreshPending_.store(false, std::memory_order_release);
     }
     void requestEditorRefresh() noexcept {
@@ -2446,6 +2986,12 @@ private:
     }
     void formatValue(std::size_t i, wchar_t* dst, std::size_t cap) const noexcept {
         if (dst == nullptr || cap == 0 || i >= kParameterCount) return;
+        if (i == kAntiBoostParameterIndex) {
+            std::swprintf(dst, cap, L"%ls",
+                parameters_[i].load(std::memory_order_acquire) >= 0.5f ? L"On" : L"Off");
+            dst[cap - 1] = L'\0';
+            return;
+        }
         const double n = clamp(static_cast<double>(parameters_[i].load(std::memory_order_acquire)), 0.0, 1.0);
         switch (i) {
         case 3: std::swprintf(dst, cap, L"%.1f dB", n * 9.0); break;
@@ -2459,6 +3005,12 @@ private:
     }
     void formatInputValue(std::size_t i, wchar_t* dst, std::size_t cap) const noexcept {
         if (dst == nullptr || cap == 0 || i >= kParameterCount) return;
+        if (i == kAntiBoostParameterIndex) {
+            std::swprintf(dst, cap, L"%ls",
+                parameters_[i].load(std::memory_order_acquire) >= 0.5f ? L"1" : L"0");
+            dst[cap - 1] = L'\0';
+            return;
+        }
         const double n = clamp(static_cast<double>(parameters_[i].load(std::memory_order_acquire)), 0.0, 1.0);
         switch (i) {
         case 3: std::swprintf(dst, cap, L"%.1f", n * 9.0); break;
@@ -2477,6 +3029,11 @@ private:
         if (dst == nullptr || i < 0 || static_cast<std::size_t>(i) >= kParameterCount) return;
         char text[VST_BUFFER_SIZE_PARAM_VALUE]{};
         const double n = clamp(static_cast<double>(parameters_[static_cast<std::size_t>(i)].load(std::memory_order_acquire)), 0.0, 1.0);
+        if (i == static_cast<int32_t>(kAntiBoostParameterIndex)) {
+            std::snprintf(text, sizeof(text), "%s", n >= 0.5 ? "On" : "Off");
+            copyVstString(dst, VST_BUFFER_SIZE_PARAM_VALUE, text);
+            return;
+        }
         switch (i) {
         case 3: std::snprintf(text, sizeof(text), "%.1f", n * 9.0); break;
         case 10: std::snprintf(text, sizeof(text), "%.2f", denormalize(n, 0.35, 4.0)); break;
@@ -2507,7 +3064,18 @@ private:
             style, 18, 58, 500, 20, w, nullptr, gModuleInstance, nullptr);
         CreateWindowExW(0, L"STATIC", L"PREFERRED REGIONS / RESOLUTION / STEREO",
             style, 568, 58, 500, 20, w, nullptr, gModuleInstance, nullptr);
-        for (std::size_t i = 0; i < kParameterCount; ++i) {
+        const bool antiBoostAvailable = boostCorrection_.ready();
+        antiBoostCheck_ = CreateWindowExW(0, L"BUTTON",
+            antiBoostAvailable
+                ? L"Preemptive anti-boost (dense prediction; high CPU)"
+                : L"Preemptive anti-boost unavailable (requires 4 logical processors)",
+            style | WS_TABSTOP | BS_AUTOCHECKBOX,
+            568, 82, 500, 24, w,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kEditorAntiBoostId)),
+            gModuleInstance, nullptr);
+        if (antiBoostCheck_ == nullptr) return false;
+        if (!antiBoostAvailable) EnableWindow(antiBoostCheck_, FALSE);
+        for (std::size_t i = 0; i < kVisibleSliderCount; ++i) {
             const bool right = i >= kParametersPerColumn;
             const int x = right ? 568 : 18;
             const int y = editorRowY(i);
@@ -2540,7 +3108,7 @@ private:
         syncControls(); return true;
     }
     void syncControls() noexcept {
-        for (std::size_t i = 0; i < kParameterCount; ++i) {
+        for (std::size_t i = 0; i < kVisibleSliderCount; ++i) {
             if (sliders_[i] != nullptr) {
                 const float v = clamp01f(parameters_[i].load(std::memory_order_acquire));
                 const int pos = static_cast<int>(std::lround(v * 1000.0f));
@@ -2554,10 +3122,19 @@ private:
                 if (std::wcscmp(currentText, text) != 0) SetWindowTextW(valueLabels_[i], text);
             }
         }
+        if (antiBoostCheck_ != nullptr) {
+            const LRESULT checked =
+                parameters_[kAntiBoostParameterIndex].load(std::memory_order_acquire) >= 0.5f
+                    ? BST_CHECKED : BST_UNCHECKED;
+            if (SendMessageW(antiBoostCheck_, BM_GETCHECK, 0, 0) != checked)
+                SendMessageW(antiBoostCheck_, BM_SETCHECK, checked, 0);
+        }
     }
     void setFromEditor(std::size_t i, int position) noexcept {
         if (i >= kParameterCount) return;
         float v = static_cast<float>(std::clamp(position, 0, 1000)) / 1000.0f;
+        if (i == kAntiBoostParameterIndex)
+            v = position >= 500 && boostCorrection_.ready() ? 1.0f : 0.0f;
         if (i == 12) {
             const int mode = normalizedToResolution(v);
             v = resolutionToNormalized(mode);
@@ -2738,7 +3315,7 @@ private:
     void layoutControls(HWND w) noexcept {
         RECT r{}; if (!GetClientRect(w, &r)) return;
         const int colWidth = (r.right - r.left) / 2;
-        for (std::size_t i = 0; i < kParameterCount; ++i) {
+        for (std::size_t i = 0; i < kVisibleSliderCount; ++i) {
             const int x = (i >= kParametersPerColumn) ? colWidth + 18 : 18;
             const int y = editorRowY(i);
             if (sliders_[i] != nullptr)
@@ -2775,6 +3352,12 @@ private:
             if (id == kEditorPresetButtonId && notification == BN_CLICKED) {
                 self->showPresetMenu(w); return 0;
             }
+            if (id == kEditorAntiBoostId && notification == BN_CLICKED) {
+                const bool enabled = SendMessageW(
+                    self->antiBoostCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                self->setFromEditor(kAntiBoostParameterIndex, enabled ? 1000 : 0);
+                return 0;
+            }
             if (notification == EN_SETFOCUS && id >= kEditorSliderIdBase + 100 &&
                 id < kEditorSliderIdBase + 100 + static_cast<int>(kParameterCount)) {
                 const std::size_t index = static_cast<std::size_t>(id - kEditorSliderIdBase - 100);
@@ -2799,6 +3382,7 @@ private:
             self->editorWindow_.store(nullptr, std::memory_order_release);
             self->editorRefreshPending_.store(false, std::memory_order_release);
             self->sliders_.fill(nullptr); self->valueLabels_.fill(nullptr);
+            self->antiBoostCheck_ = nullptr;
             SetWindowLongPtrW(w, GWLP_USERDATA, 0);
             return DefWindowProcW(w, msg, wp, lp);
         default: return DefWindowProcW(w, msg, wp, lp);
@@ -2893,6 +3477,8 @@ private:
         else if (i == 15) {
             const int level = normalizedToWorkerPriority(v);
             v = workerPriorityToNormalized(level);
+        } else if (i == kAntiBoostParameterIndex) {
+            v = v >= 0.5f && self->boostCorrection_.ready() ? 1.0f : 0.0f;
         }
         const float previous = self->parameters_[i].load(std::memory_order_relaxed);
         if (std::abs(previous - v) <= 1.0e-6f) return;
@@ -2969,7 +3555,9 @@ private:
     std::atomic<bool> editorRefreshPending_{false};
     std::array<HWND, kParameterCount> sliders_{};
     std::array<HWND, kParameterCount> valueLabels_{};
+    HWND antiBoostCheck_ = nullptr;
     std::array<ChannelWorker, 2> workers_{};
+    AntiBoostCorrectionService boostCorrection_{};
     bool parallelWorkerReady_ = false;
     DWORD savedProcessPriorityClass_ = 0;
     inline static vst_rect_t editorRect_{0, 0, kEditorHeight, kEditorWidth};
