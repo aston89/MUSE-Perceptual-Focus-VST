@@ -46,7 +46,7 @@
 | Property | Implementation |
 |---|---|
 | Project | MUSE - Perceptual Focus |
-| Source revision | 1.4.0 |
+| Source revision | 1.4.1 |
 | Format | Windows x64 VST2 |
 | Primary host target | Equalizer APO; other compatible VST2 hosts may work |
 | Processing | Stereo, 32-bit floating point |
@@ -221,7 +221,7 @@ Stereo Link controls how masking decisions are shared. It is not a stereo-width 
 
 ## Predictive Reconstruction Guard
 
-The v1.4.0 source introduces an optional reconstruction-response constraint, exposed in the editor as **Preemptive Anti-Boost**. It addresses a subtle consequence of MUSE's complementary IIR architecture: although no individual region is ever boosted, the complex responses of overlapping regions can add together constructively at some frequencies.
+The v1.4.1 source introduces an optional reconstruction-response constraint, exposed in the editor as **Preemptive Anti-Boost**. It addresses a subtle consequence of MUSE's complementary IIR architecture: although no individual region is ever boosted, the complex responses of overlapping regions can add together constructively at some frequencies.
 
 In other words, *subtractive gains do not automatically imply a subtractive total response*. A sufficiently uneven gain profile can create a small reconstructed-response peak even when every individual band gain is at or below 0 dB.
 
@@ -488,7 +488,7 @@ The plugin DLL build additionally needs the fetched `vst.h` include directory an
 
 ## Validation and field notes
 
-The v1.4.0 source's self-test harness currently reports **96 checks**. A local GCC C++17 build and run of the uploaded source completed with **96/96 checks passed** during this README update.
+The v1.4.1 source's self-test harness currently reports **96 checks**. A local GCC C++17 build and run of the uploaded source completed with **96/96 checks passed** during this README update.
 
 The suite covers:
 
