@@ -1946,6 +1946,9 @@ constexpr int32_t kVstEffectGetVstVersion = 58;
 constexpr int32_t kVstHostGetVstVersion = 1;
 constexpr int32_t kVstVersion24 = 2400;
 constexpr int32_t kPluginVersion = 1303;
+constexpr int32_t kVstHostAutomate = 0;
+constexpr int32_t kVstHostBeginEdit = 43;
+constexpr int32_t kVstHostEndEdit = 44;
 // v1.3.3 adds a 16th parameter (Worker Priority) for unified thread priority control.
 // The original 15-parameter layout and normalized ranges are unchanged from v1.2;
 // retain MESA so existing host states remain compatible.
@@ -2454,6 +2457,22 @@ private:
         }
         dst[cap - 1] = L'\0';
     }
+    void formatInputValue(std::size_t i, wchar_t* dst, std::size_t cap) const noexcept {
+        if (dst == nullptr || cap == 0 || i >= kParameterCount) return;
+        const double n = clamp(static_cast<double>(parameters_[i].load(std::memory_order_acquire)), 0.0, 1.0);
+        switch (i) {
+        case 3: std::swprintf(dst, cap, L"%.1f", n * 9.0); break;
+        case 10: std::swprintf(dst, cap, L"%.2f", denormalize(n, 0.35, 4.0)); break;
+        case 12: std::swprintf(dst, cap, L"%d", resolutionBandCount(normalizedToResolution(static_cast<float>(n)))); break;
+        case 14: std::swprintf(dst, cap, L"%.0f", denormalize(n, 250.0, 1500.0)); break;
+        case 15:
+            std::swprintf(dst, cap, L"%ls",
+                kWorkerPriorityNames[static_cast<std::size_t>(normalizedToWorkerPriority(static_cast<float>(n)))]);
+            break;
+        default: std::swprintf(dst, cap, L"%.1f", n * 100.0); break;
+        }
+        dst[cap - 1] = L'\0';
+    }
     void formatParameter(int32_t i, void* dst) const noexcept {
         if (dst == nullptr || i < 0 || static_cast<std::size_t>(i) >= kParameterCount) return;
         char text[VST_BUFFER_SIZE_PARAM_VALUE]{};
@@ -2482,10 +2501,12 @@ private:
             946, 7, 150, 28, w,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(kEditorPresetButtonId)),
             gModuleInstance, nullptr);
+        CreateWindowExW(0, L"STATIC", L"Click a value to type; Enter applies, Esc cancels.",
+            style, 18, 33, 500, 18, w, nullptr, gModuleInstance, nullptr);
         CreateWindowExW(0, L"STATIC", L"MASKING / CUT CONTROL",
-            style, 18, 48, 500, 20, w, nullptr, gModuleInstance, nullptr);
+            style, 18, 58, 500, 20, w, nullptr, gModuleInstance, nullptr);
         CreateWindowExW(0, L"STATIC", L"PREFERRED REGIONS / RESOLUTION / STEREO",
-            style, 568, 48, 500, 20, w, nullptr, gModuleInstance, nullptr);
+            style, 568, 58, 500, 20, w, nullptr, gModuleInstance, nullptr);
         for (std::size_t i = 0; i < kParameterCount; ++i) {
             const bool right = i >= kParametersPerColumn;
             const int x = right ? 568 : 18;
@@ -2512,6 +2533,9 @@ private:
                 gModuleInstance, nullptr);
             if (value == nullptr) return false;
             valueLabels_[i] = value;
+            if (!SetWindowSubclass(value, &valueEditProc, static_cast<UINT_PTR>(i + 1),
+                    reinterpret_cast<DWORD_PTR>(this)))
+                return false;
         }
         syncControls(); return true;
     }
@@ -2552,14 +2576,26 @@ private:
             wchar_t text[64]{}; formatValue(i, text, 64); SetWindowTextW(valueLabels_[i], text);
         }
     }
+    void notifyHostEditorChange(std::size_t i, float normalized) noexcept {
+        if (host_ == nullptr) return;
+        const int32_t parameter = static_cast<int32_t>(i);
+        host_(&effect_, kVstHostBeginEdit, parameter, 0, nullptr, 0.0f);
+        host_(&effect_, kVstHostAutomate, parameter, 0, nullptr, normalized);
+        host_(&effect_, kVstHostEndEdit, parameter, 0, nullptr, 0.0f);
+    }
     void setFromEditorValue(std::size_t i, double value) noexcept {
         float normalized = 0.0f;
         if (!normalizeParameterEditorValue(i, value, normalized)) return;
+        const float previous = parameters_[i].load(std::memory_order_acquire);
+        if (std::abs(previous - normalized) <= 1.0e-6f) {
+            syncControls();
+            return;
+        }
         parameters_[i].store(normalized, std::memory_order_release);
         if (i == 12 && sliders_[i] != nullptr)
             SendMessageW(sliders_[i], TBM_SETPOS, TRUE,
                 static_cast<LPARAM>(std::lround(normalized * 1000.0f)));
-        if (host_ != nullptr) host_(&effect_, 0, static_cast<int32_t>(i), 0, nullptr, normalized);
+        notifyHostEditorChange(i, normalized);
         syncControls();
     }
 
@@ -2578,8 +2614,7 @@ private:
                 const float normalized = workerPriorityToNormalized(level);
                 parameters_[i].store(normalized, std::memory_order_release);
                 applyWorkerPriority();
-                if (host_ != nullptr)
-                    host_(&effect_, 0, static_cast<int32_t>(i), 0, nullptr, normalized);
+                notifyHostEditorChange(i, normalized);
                 if (sliders_[i] != nullptr)
                     SendMessageW(sliders_[i], TBM_SETPOS, TRUE,
                         static_cast<LPARAM>(std::lround(normalized * 1000.0f)));
@@ -2742,6 +2777,10 @@ private:
             }
             if (notification == EN_SETFOCUS && id >= kEditorSliderIdBase + 100 &&
                 id < kEditorSliderIdBase + 100 + static_cast<int>(kParameterCount)) {
+                const std::size_t index = static_cast<std::size_t>(id - kEditorSliderIdBase - 100);
+                wchar_t text[64]{};
+                self->formatInputValue(index, text, 64);
+                SetWindowTextW(reinterpret_cast<HWND>(lp), text);
                 SendMessageW(reinterpret_cast<HWND>(lp), EM_SETSEL, 0, -1);
                 return 0;
             }
@@ -2764,6 +2803,26 @@ private:
             return DefWindowProcW(w, msg, wp, lp);
         default: return DefWindowProcW(w, msg, wp, lp);
         }
+    }
+    static LRESULT CALLBACK valueEditProc(HWND edit, UINT msg, WPARAM wp, LPARAM lp,
+                                           UINT_PTR subclassId, DWORD_PTR reference) noexcept {
+        auto* self = reinterpret_cast<MuseEsPerceptualPlugin*>(reference);
+        const std::size_t index = static_cast<std::size_t>(subclassId - 1);
+        if (self != nullptr && index < kParameterCount && msg == WM_KEYDOWN) {
+            if (wp == VK_RETURN) {
+                if (self->sliders_[index] != nullptr) SetFocus(self->sliders_[index]);
+                return 0;
+            }
+            if (wp == VK_ESCAPE) {
+                wchar_t text[64]{};
+                self->formatInputValue(index, text, 64);
+                SetWindowTextW(edit, text);
+                if (self->sliders_[index] != nullptr) SetFocus(self->sliders_[index]);
+                return 0;
+            }
+        }
+        if (msg == WM_NCDESTROY) RemoveWindowSubclass(edit, &valueEditProc, subclassId);
+        return DefSubclassProc(edit, msg, wp, lp);
     }
 
     static intptr_t VST_FUNCTION_INTERFACE dispatch(vst_effect_t* e, int32_t opcode,
