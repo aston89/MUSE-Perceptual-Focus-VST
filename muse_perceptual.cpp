@@ -1,5 +1,5 @@
 /*
- * MUSE Perceptual Focus v1.4.1 (FTZ/DAZ, AVX1, parallel workers, predictive anti-boost guard)
+ * MUSE Perceptual Focus v1.4.2 (FTZ/DAZ, selectable AVX1, parallel workers, predictive anti-boost guard)
  * Real-time, subtractive, preference-guided self-masking processor.
  * Build the baseline source normally. Compile this same file once more with
  * /DMUSE_AVX_KERNEL /arch:AVX to produce the optional AVX1 kernel object.
@@ -575,7 +575,15 @@ public:
     using ChannelsWait = void(*)(void*) noexcept;
     using DecisionParallel = void(*)(void*, StereoEngine*, int, int, int) noexcept;
 
-    explicit StereoEngine(bool enableAvx = true) noexcept : avxEnabled_(enableAvx && cpuSupportsAvx()) {}
+    explicit StereoEngine(bool enableAvx = true) noexcept
+        : avxSupported_(cpuSupportsAvx()), avxEnabled_(enableAvx && avxSupported_) {}
+    bool avxSupported() const noexcept { return avxSupported_; }
+    bool avxEnabled() const noexcept {
+        return avxEnabled_.load(std::memory_order_acquire);
+    }
+    void setAvxEnabled(bool enabled) noexcept {
+        avxEnabled_.store(enabled && avxSupported_, std::memory_order_release);
+    }
     void setBoostCorrectionCallbacks(BoostSubmit submit, BoostTake take,
                                      void* context) noexcept {
         boostSubmit_ = submit;
@@ -1291,7 +1299,7 @@ private:
 
     void makeBands(ChannelState& ch, float input, const BandConfiguration& cfg) noexcept {
         const auto& f = cfg.filters;
-        if (avxEnabled_) {
+        if (avxEnabled()) {
             muse_avx_make_bands(cfg.splitCount, cfg.bandCount, input,
                 f.b0.data(), f.b1.data(), f.b2.data(), f.a1.data(), f.a2.data(),
                 ch.z1.data(), ch.z2.data(), ch.low.data(), ch.band.data());
@@ -1327,7 +1335,7 @@ private:
 
     void updateBandPowers(ChannelState& ch, int channel, const BandConfiguration& cfg) noexcept {
         const ChannelControl& control = channelControls_[static_cast<std::size_t>(channel)];
-        if (avxEnabled_) {
+        if (avxEnabled()) {
             muse_avx_update_powers(cfg.bandCount, ch.band.data(), ch.power.data(),
                                        control.powerAttackAlpha, control.powerReleaseAlpha);
             return;
@@ -1557,7 +1565,8 @@ private:
     double gainReleaseTimeMs_ = 28.0;
     bool prepared_ = false;
     bool parametersInitialized_ = false;
-    bool avxEnabled_ = false;
+    const bool avxSupported_ = false;
+    std::atomic<bool> avxEnabled_{false};
     int activeMode_ = 1;
     Parameters target_{};
     Parameters current_{};
@@ -2083,7 +2092,7 @@ int main() {
     const Parameters blockParams = strongParams(1);
     sampleReference->setParameters(blockParams);
     blockEngine->setParameters(blockParams);
-    std::array<float, 64> inL{}, inR{}, outL{}, outR{};
+    std::array<float, 64> inL{}, inR{}, outL{}, outR{}, refOutL{}, refOutR{};
     double blockPathError = 0.0;
     for (int base = 0; base < 64 * 48; base += 64) {
         for (int n = 0; n < 64; ++n) {
@@ -2103,6 +2112,41 @@ int main() {
         }
     }
     check(blockPathError < 2.0e-6, "block processing matches sample processing");
+
+    auto toggleReference = makeTestEngine(false);
+    auto toggleEngine = makeTestEngine(false);
+    if (!toggleReference || !toggleEngine) {
+        std::cerr << "[FATAL] Could not allocate AVX-toggle test engines.\n";
+        return 2;
+    }
+    check(toggleReference->prepare(48000.0) && toggleEngine->prepare(48000.0),
+          "prepare AVX-toggle test engines");
+    toggleReference->setParameters(blockParams);
+    toggleEngine->setParameters(blockParams);
+    double avxToggleError = 0.0;
+    for (int block = 0; block < 16; ++block) {
+        toggleEngine->setAvxEnabled(block >= 8);
+        for (int n = 0; n < 64; ++n) {
+            const float t = static_cast<float>(block * 64 + n) / 48000.0f;
+            inL[static_cast<std::size_t>(n)] = 0.18f *
+                std::sin(static_cast<float>(2.0 * kPi * 880.0 * t));
+            inR[static_cast<std::size_t>(n)] = 0.16f *
+                std::sin(static_cast<float>(2.0 * kPi * 1320.0 * t));
+        }
+        toggleReference->processStereoBlock(inL.data(), inR.data(), refOutL.data(),
+            refOutR.data(), 64, false);
+        toggleEngine->processStereoBlock(inL.data(), inR.data(), outL.data(),
+            outR.data(), 64, false);
+        for (int n = 0; n < 64; ++n) {
+            avxToggleError = std::max(avxToggleError, std::abs(static_cast<double>(
+                refOutL[static_cast<std::size_t>(n)] - outL[static_cast<std::size_t>(n)])));
+            avxToggleError = std::max(avxToggleError, std::abs(static_cast<double>(
+                refOutR[static_cast<std::size_t>(n)] - outR[static_cast<std::size_t>(n)])));
+        }
+    }
+    check(avxToggleError < 2.0e-6 &&
+          toggleEngine->avxEnabled() == toggleEngine->avxSupported(),
+          "runtime AVX1 toggle matches the baseline and respects CPU support");
 
     auto parallelReference = makeTestEngine(false);
     auto parallelEngine = makeTestEngine(true);
@@ -2280,21 +2324,22 @@ constexpr int32_t kPluginVersion = 1304;
 constexpr int32_t kVstHostAutomate = 0;
 constexpr int32_t kVstHostBeginEdit = 43;
 constexpr int32_t kVstHostEndEdit = 44;
-// v1.3.4 appends the opt-in reconstruction anti-boost guard without moving
-// any parameter indices already saved by hosts.
+// New controls are appended without moving parameter indices already saved by hosts.
 // The existing 16 parameter indices and normalized ranges remain stable;
 // retain MESA so saved host states stay compatible.
 constexpr int32_t kPluginUniqueId = static_cast<int32_t>(VST_FOURCC('M', 'E', 'S', 'A'));
-constexpr std::size_t kParameterCount = 17;
+constexpr std::size_t kParameterCount = 18;
 constexpr std::size_t kVisibleSliderCount = 16;
 constexpr std::size_t kAntiBoostParameterIndex = 16;
+constexpr std::size_t kAvxParameterIndex = 17;
 constexpr UINT kEditorRefreshMessage = WM_APP + 0x62;
 constexpr int kEditorSliderIdBase = 5200;
 constexpr int kEditorPresetButtonId = 5400;
 constexpr int kEditorAntiBoostId = 5500;
+constexpr int kEditorAvxId = 5501;
 constexpr int kParametersPerColumn = 8; // 16 parameters / 2 columns = 8 per column
 constexpr int kEditorWidth = 1120;
-constexpr int kEditorHeight = 480; // Increased to accommodate 16 parameters (2 rows of 8)
+constexpr int kEditorHeight = 480;
 constexpr int kEditorFirstRowY = 112;
 constexpr int kEditorRowHeight = 39;
 constexpr wchar_t kEditorClassName[] = L"muse_Perceptual_v134_Editor";
@@ -2331,16 +2376,16 @@ constexpr std::array<const wchar_t*, kParameterCount> kParameterNamesWide = {
     L"Focus Amount", L"Mask Sensitivity", L"Sigmoid Softness", L"Maximum Reduction",
     L"Energy Preference", L"Body", L"Vocal", L"Presence", L"Articulation", L"Air",
     L"Focus Width", L"Responsiveness", L"Band Resolution", L"Stereo Link", L"Detector Update",
-    L"Worker Priority", L"Preemptive Anti-Boost"
+    L"Worker Priority", L"Preemptive Anti-Boost", L"Use AVX1"
 };
 constexpr std::array<const char*, kParameterCount> kParameterNames = {
     "Focus Amount", "Mask Sensitivity", "Sigmoid Softness", "Maximum Reduction",
     "Energy Preference", "Body", "Vocal", "Presence", "Articulation", "Air",
     "Focus Width", "Responsiveness", "Band Resolution", "Stereo Link", "Detector Update",
-    "Worker Priority", "Preemptive Anti-Boost"
+    "Worker Priority", "Preemptive Anti-Boost", "Use AVX1"
 };
 constexpr std::array<const char*, kParameterCount> kParameterLabels = {
-    "%", "%", "%", "dB", "%", "%", "%", "%", "%", "%", "Bark", "%", "bands", "%", "Hz", "level", "on/off"
+    "%", "%", "%", "dB", "%", "%", "%", "%", "%", "%", "Bark", "%", "bands", "%", "Hz", "level", "on/off", "on/off"
 };
 
 inline float clamp01f(float x) noexcept {
@@ -2411,6 +2456,27 @@ public:
     vst_effect_t* effect() noexcept { return &effect_; }
 
 private:
+    class EngineLockGuard final {
+    public:
+        EngineLockGuard(SRWLOCK& lock, bool wait) noexcept : lock_(lock) {
+            if (wait) {
+                AcquireSRWLockExclusive(&lock_);
+                acquired_ = true;
+            } else {
+                acquired_ = TryAcquireSRWLockExclusive(&lock_) != FALSE;
+            }
+        }
+        ~EngineLockGuard() noexcept {
+            if (acquired_) ReleaseSRWLockExclusive(&lock_);
+        }
+        EngineLockGuard(const EngineLockGuard&) = delete;
+        EngineLockGuard& operator=(const EngineLockGuard&) = delete;
+        bool acquired() const noexcept { return acquired_; }
+    private:
+        SRWLOCK& lock_;
+        bool acquired_ = false;
+    };
+
     struct DecisionWorker {
         HANDLE workEvent = nullptr;
         HANDLE doneEvent = nullptr;
@@ -2597,7 +2663,6 @@ private:
             }
             return 0;
         }
-
         static unsigned __stdcall helperProc(void* context) noexcept {
             auto* self = static_cast<AntiBoostCorrectionService*>(context);
             if (self == nullptr) return 0;
@@ -2996,6 +3061,7 @@ private:
         parameters_[14].store(normalizeLinear(1000.0, 250.0, 1500.0)); // 1 kHz default detector cadence
         parameters_[15].store(workerPriorityToNormalized(3)); // Above Normal (matches v1.3.2 behavior)
         parameters_[kAntiBoostParameterIndex].store(0.0f);
+        parameters_[kAvxParameterIndex].store(engine_.avxSupported() ? 1.0f : 0.0f);
     }
     Parameters makeParameters() const noexcept {
         Parameters p;
@@ -3049,6 +3115,7 @@ private:
         if (w != nullptr && IsWindow(w)) DestroyWindow(w);
         sliders_.fill(nullptr); valueLabels_.fill(nullptr);
         antiBoostCheck_ = nullptr;
+        avxCheck_ = nullptr;
         editorRefreshPending_.store(false, std::memory_order_release);
     }
     void requestEditorRefresh() noexcept {
@@ -3063,7 +3130,7 @@ private:
     }
     void formatValue(std::size_t i, wchar_t* dst, std::size_t cap) const noexcept {
         if (dst == nullptr || cap == 0 || i >= kParameterCount) return;
-        if (i == kAntiBoostParameterIndex) {
+        if (i == kAntiBoostParameterIndex || i == kAvxParameterIndex) {
             std::swprintf(dst, cap, L"%ls",
                 parameters_[i].load(std::memory_order_acquire) >= 0.5f ? L"On" : L"Off");
             dst[cap - 1] = L'\0';
@@ -3082,7 +3149,7 @@ private:
     }
     void formatInputValue(std::size_t i, wchar_t* dst, std::size_t cap) const noexcept {
         if (dst == nullptr || cap == 0 || i >= kParameterCount) return;
-        if (i == kAntiBoostParameterIndex) {
+        if (i == kAntiBoostParameterIndex || i == kAvxParameterIndex) {
             std::swprintf(dst, cap, L"%ls",
                 parameters_[i].load(std::memory_order_acquire) >= 0.5f ? L"1" : L"0");
             dst[cap - 1] = L'\0';
@@ -3106,7 +3173,8 @@ private:
         if (dst == nullptr || i < 0 || static_cast<std::size_t>(i) >= kParameterCount) return;
         char text[VST_BUFFER_SIZE_PARAM_VALUE]{};
         const double n = clamp(static_cast<double>(parameters_[static_cast<std::size_t>(i)].load(std::memory_order_acquire)), 0.0, 1.0);
-        if (i == static_cast<int32_t>(kAntiBoostParameterIndex)) {
+        if (i == static_cast<int32_t>(kAntiBoostParameterIndex) ||
+            i == static_cast<int32_t>(kAvxParameterIndex)) {
             std::snprintf(text, sizeof(text), "%s", n >= 0.5 ? "On" : "Off");
             copyVstString(dst, VST_BUFFER_SIZE_PARAM_VALUE, text);
             return;
@@ -3129,7 +3197,7 @@ private:
     }
     bool createControls(HWND w) noexcept {
         const DWORD style = WS_CHILD | WS_VISIBLE;
-        CreateWindowExW(0, L"STATIC", L"32 / 64 / 128 / 256 / 512 ERB regions | independent L/R | AVX1 | detector 250-1500 Hz",
+        CreateWindowExW(0, L"STATIC", L"32 / 64 / 128 / 256 / 512 ERB regions | independent L/R | detector 250-1500 Hz",
             style, 18, 10, 900, 22, w, nullptr, gModuleInstance, nullptr);
         CreateWindowExW(0, L"BUTTON", L"Presets...", style | WS_TABSTOP | BS_PUSHBUTTON,
             946, 7, 150, 28, w,
@@ -3141,6 +3209,14 @@ private:
             style, 18, 58, 500, 20, w, nullptr, gModuleInstance, nullptr);
         CreateWindowExW(0, L"STATIC", L"PREFERRED REGIONS / RESOLUTION / STEREO",
             style, 568, 58, 500, 20, w, nullptr, gModuleInstance, nullptr);
+        avxCheck_ = CreateWindowExW(0, L"BUTTON",
+            L"Use AVX1 kernel (diagnostic compatibility option)",
+            style | WS_TABSTOP | BS_AUTOCHECKBOX,
+            18, 82, 500, 24, w,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kEditorAvxId)),
+            gModuleInstance, nullptr);
+        if (avxCheck_ == nullptr) return false;
+        if (!engine_.avxSupported()) EnableWindow(avxCheck_, FALSE);
         const bool antiBoostAvailable = boostCorrection_.ready();
         antiBoostCheck_ = CreateWindowExW(0, L"BUTTON",
             antiBoostAvailable
@@ -3206,12 +3282,21 @@ private:
             if (SendMessageW(antiBoostCheck_, BM_GETCHECK, 0, 0) != checked)
                 SendMessageW(antiBoostCheck_, BM_SETCHECK, checked, 0);
         }
+        if (avxCheck_ != nullptr) {
+            const LRESULT checked =
+                parameters_[kAvxParameterIndex].load(std::memory_order_acquire) >= 0.5f
+                    ? BST_CHECKED : BST_UNCHECKED;
+            if (SendMessageW(avxCheck_, BM_GETCHECK, 0, 0) != checked)
+                SendMessageW(avxCheck_, BM_SETCHECK, checked, 0);
+        }
     }
     void setFromEditor(std::size_t i, int position) noexcept {
         if (i >= kParameterCount) return;
         float v = static_cast<float>(std::clamp(position, 0, 1000)) / 1000.0f;
         if (i == kAntiBoostParameterIndex)
             v = position >= 500 && boostCorrection_.ready() ? 1.0f : 0.0f;
+        else if (i == kAvxParameterIndex)
+            v = position >= 500 && engine_.avxSupported() ? 1.0f : 0.0f;
         if (i == 12) {
             const int mode = normalizedToResolution(v);
             v = resolutionToNormalized(mode);
@@ -3435,6 +3520,12 @@ private:
                 self->setFromEditor(kAntiBoostParameterIndex, enabled ? 1000 : 0);
                 return 0;
             }
+            if (id == kEditorAvxId && notification == BN_CLICKED) {
+                const bool enabled = SendMessageW(
+                    self->avxCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                self->setFromEditor(kAvxParameterIndex, enabled ? 1000 : 0);
+                return 0;
+            }
             if (notification == EN_SETFOCUS && id >= kEditorSliderIdBase + 100 &&
                 id < kEditorSliderIdBase + 100 + static_cast<int>(kParameterCount)) {
                 const std::size_t index = static_cast<std::size_t>(id - kEditorSliderIdBase - 100);
@@ -3460,6 +3551,7 @@ private:
             self->editorRefreshPending_.store(false, std::memory_order_release);
             self->sliders_.fill(nullptr); self->valueLabels_.fill(nullptr);
             self->antiBoostCheck_ = nullptr;
+            self->avxCheck_ = nullptr;
             SetWindowLongPtrW(w, GWLP_USERDATA, 0);
             return DefWindowProcW(w, msg, wp, lp);
         default: return DefWindowProcW(w, msg, wp, lp);
@@ -3556,6 +3648,8 @@ private:
             v = workerPriorityToNormalized(level);
         } else if (i == kAntiBoostParameterIndex) {
             v = v >= 0.5f && self->boostCorrection_.ready() ? 1.0f : 0.0f;
+        } else if (i == kAvxParameterIndex) {
+            v = v >= 0.5f && self->engine_.avxSupported() ? 1.0f : 0.0f;
         }
         const float previous = self->parameters_[i].load(std::memory_order_relaxed);
         if (std::abs(previous - v) <= 1.0e-6f) return;
@@ -3567,6 +3661,15 @@ private:
         auto* self = fromEffect(e); if (self == nullptr || i >= kParameterCount) return 0.0f;
         return clamp01f(self->parameters_[i].load(std::memory_order_acquire));
     }
+    static void processBypass(const float* inL, const float* inR, float* outL,
+                              float* outR, int32_t samples, bool accumulate) noexcept {
+        for (int32_t i = 0; i < samples; ++i) {
+            const float l = inL != nullptr ? inL[i] : 0.0f;
+            const float r = inR != nullptr ? inR[i] : 0.0f;
+            if (accumulate) { outL[i] += l; outR[i] += r; }
+            else { outL[i] = l; outR[i] = r; }
+        }
+    }
     static void processBlock(MuseEsPerceptualPlugin* self, const float* const* inputs,
         float** outputs, int32_t samples, bool accumulate) noexcept {
         if (self == nullptr || outputs == nullptr || samples <= 0) return;
@@ -3574,21 +3677,22 @@ private:
         const float* inR = inputs != nullptr ? inputs[1] : nullptr;
         float* outL = outputs[0]; float* outR = outputs[1];
         if (outL == nullptr || outR == nullptr) return;
+        EngineLockGuard engineGuard(self->engineLock_, false);
+        if (!engineGuard.acquired()) {
+            processBypass(inL, inR, outL, outR, samples, accumulate);
+            return;
+        }
         const bool ready = self->isPreparedForCurrentRate();
         const bool bypass = self->bypass_.load(std::memory_order_acquire) ||
             !self->mainsActive_.load(std::memory_order_acquire) || !ready;
         if (bypass) {
-            for (int32_t i = 0; i < samples; ++i) {
-                const float l = inL != nullptr ? inL[i] : 0.0f;
-                const float r = inR != nullptr ? inR[i] : 0.0f;
-                if (accumulate) { outL[i] += l; outR[i] += r; }
-                else { outL[i] = l; outR[i] = r; }
-            }
+            processBypass(inL, inR, outL, outR, samples, accumulate);
             return;
         }
-        // The host may invoke processBlock on any of its audio threads. Protect
-        // the synchronous/fallback path as well, then restore the host's MXCSR.
+        // Contending callbacks pass through rather than reusing shared engine and worker state.
         ScopedDenormalMode denormalMode;
+        self->engine_.setAvxEnabled(
+            self->parameters_[kAvxParameterIndex].load(std::memory_order_acquire) >= 0.5f);
         self->engine_.setParameters(self->makeParameters());
         const auto submit = self->parallelWorkerReady_ ? &submitChannel : nullptr;
         const auto wait = self->parallelWorkerReady_ ? &waitChannels : nullptr;
@@ -3610,10 +3714,13 @@ private:
         return std::isfinite(sr) && std::abs(sr - readyRate) < 0.5;
     }
     bool prepareForCurrentRate() noexcept {
+        EngineLockGuard engineGuard(engineLock_, true);
         const double sr = sampleRate_.load(std::memory_order_acquire);
         prepared_.store(false, std::memory_order_release);
         const bool ok = engine_.prepare(sr);
         if (ok) {
+            engine_.setAvxEnabled(
+                parameters_[kAvxParameterIndex].load(std::memory_order_acquire) >= 0.5f);
             engine_.setParameters(makeParameters());
             preparedRate_.store(sr, std::memory_order_release);
             prepared_.store(true, std::memory_order_release);
@@ -3624,6 +3731,7 @@ private:
     vst_effect_t effect_{};
     vst_host_callback_t host_ = nullptr;
     StereoEngine engine_{};
+    SRWLOCK engineLock_ = SRWLOCK_INIT;
     std::array<std::atomic<float>, kParameterCount> parameters_{};
     std::atomic<double> sampleRate_{44100.0};
     std::atomic<bool> bypass_{false};
@@ -3633,6 +3741,7 @@ private:
     std::array<HWND, kParameterCount> sliders_{};
     std::array<HWND, kParameterCount> valueLabels_{};
     HWND antiBoostCheck_ = nullptr;
+    HWND avxCheck_ = nullptr;
     std::array<ChannelWorker, 2> workers_{};
     AntiBoostCorrectionService boostCorrection_{};
     bool parallelWorkerReady_ = false;
