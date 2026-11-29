@@ -15,28 +15,16 @@
 
 > **The mix is not short of information. Sometimes too many parts are competing to be heard at once.**
 >
-> MUSE approaches that problem by estimating spectral masking relationships and gently attenuating likely maskers around regions that the listener has chosen to preserve. It does not try to make every frequency louder, brighter or more prominent. It tries to make the existing information easier to follow.
-
----
+> MUSE estimates spectral masking relationships and gently attenuates likely maskers around regions the listener has chosen to preserve. It does not try to make every frequency louder, brighter or more prominent. It tries to make the existing information easier to follow.
 
 ## The index
 
-- [The opening frame](#the-opening-frame)
-- [What MUSE is](#what-MUSE-es-is)
-- [The question behind the engine](#the-question-behind-the-engine)
-- [The project lineage](#the-project-lineage)
-  - [CALP - content-aware loudness](#calp--content-aware-loudness)
-  - [ASIP - local spatial opportunity](#asip--local-spatial-opportunity)
-  - [DeFatiguer - perceptual stability over time](#defatiguer--perceptual-stability-over-time)
-  - [SpectralGravity - macro spectral equilibrium](#spectralgravity--macro-spectral-equilibrium)
-  - [What converged in MUSE](#what-converged-in-MUSE)
-- [What it does - and what it deliberately does not](#what-it-does--and-what-it-deliberately-does-not)
+- [At a glance](#at-a-glance)
+- [The idea behind the engine](#the-idea-behind-the-engine)
+- [What MUSE does - and what it deliberately does not](#what-muse-does---and-what-it-deliberately-does-not)
+- [Project lineage](#project-lineage)
 - [Inside the engine](#inside-the-engine)
-  - [ERB analysis bank](#1-the-erb-analysis-bank)
-  - [Bark-domain masking estimate](#2-the-bark-domain-masking-estimate)
-  - [Preferred perceptual regions](#3-preferred-perceptual-regions)
-  - [Masker attribution and subtractive gain](#4-masker-attribution-and-subtractive-gain)
-  - [Stereo behavior](#5-stereo-behavior)
+- [Predictive Reconstruction Guard](#predictive-reconstruction-guard)
 - [The controls](#the-controls)
 - [The presets](#the-presets)
 - [Time, tick rate, attack and release](#time-tick-rate-attack-and-release)
@@ -53,176 +41,88 @@
 
 ---
 
-## The opening frame
+## At a glance
 
-Imagine a dense mix as a scene with many actors speaking at the same time. The problem is not necessarily that one actor is too quiet, or that the entire scene needs more brightness. The problem may be that several voices occupy overlapping perceptual territory, making the information harder to follow.
+| Property | Implementation |
+|---|---|
+| Project | MUSE - Perceptual Focus |
+| Source revision | 1.4.0 |
+| Format | Windows x64 VST2 |
+| Primary host target | Equalizer APO; other compatible VST2 hosts may work |
+| Processing | Stereo, 32-bit floating point |
+| Analysis resolution | 32 / 64 / 128 / 256 / 512 ERB-spaced regions |
+| Detector update | 250–1500 Hz requested rate |
+| Maximum per-region reduction | 0–9 dB |
+| Stereo Link | 0–100% |
+| SIMD | Optional AVX1, runtime detected; scalar fallback |
+| Denormal handling | Scoped FTZ/DAZ on audio and persistent worker threads |
+| VST unique ID | `MESA` |
+| Parameters | 17 total: 16 existing controls plus one toggle |
+
+MUSE is a real-time, stereo, psychoacoustic-inspired **self-masking processor**. It analyses the signal, estimates relationships between target regions and likely maskers, then allocates smooth, bounded attenuation to the contributing regions.
+
+It is deliberately not a general-purpose mastering chain. It has no loudness target, conventional compressor threshold, exciter, stereo-width control or source-separation stage.
+
+## The idea behind the engine
+
+Imagine a dense mix as a scene with many actors speaking at the same time. The problem is not necessarily that one actor is too quiet or that the entire scene needs more brightness. Several voices may simply occupy overlapping perceptual territory, making the information harder to follow.
 
 A conventional equalizer asks which frequency should be raised or lowered. A compressor asks how much level should be controlled. A loudness processor asks how the programme should approach a target.
 
 MUSE asks a different question:
 
-> **Which spectral components are currently contributing to the masking of the regions I want to keep perceptually available - and how much of that competition can be reduced without redesigning the mix?**
-
-That question defines the project.
-
-MUSE is a Windows x64 VST2 processor intended for Equalizer APO and other compatible VST2 hosts. It is a real-time, stereo, psychoacoustic-inspired *self-masking* processor. It analyses the signal, estimates relationships between target regions and likely maskers, then allocates a smooth, bounded attenuation budget to the contributing regions.
-
-The result is not intended to sound like a new mix. The intent is to make the existing mix feel less crowded, less insistent and easier to follow - while leaving its identity substantially intact.
-
-## What MUSE is
-
-**MUSE - Perceptual Focus** is a real-time perceptual spectral processor built around:
-
-- a causal, ERB-spaced IIR analysis bank;
-- five selectable analysis resolutions: **32, 64, 128, 256 and 512 regions**;
-- Bark-domain spreading estimates for likely spectral maskers;
-- user-defined priority regions: Body, Vocal, Presence, Articulation and Air;
-- sigmoid-shaped masking decisions and attenuation allocation;
-- per-band attack/release smoothing;
-- independent left/right processing by default, with a continuous Stereo Link control;
-- AVX1 acceleration with a scalar fallback;
-- persistent Windows worker threads and a parallel decision path for high resolutions.
-
-The project is deliberately not a general-purpose mastering chain. It has no loudness target, no conventional compressor threshold, no exciter, no stereo-width control and no source-separation stage.
-
-### At a glance
-
-| Property | Implementation |
-|---|---|
-| Project | MUSE - Perceptual Focus |
-| Version | 1.3.4 |
-| Format | Windows x64 VST2 |
-| Host target | Equalizer APO; other compatible VST2 hosts may work |
-| Processing | Stereo, 32-bit floating point |
-| Analysis resolution | 32 / 64 / 128 / 256 / 512 ERB-spaced regions |
-| Detector Update | 250–1500 Hz requested rate |
-| Maximum per-region reduction | 0–9 dB |
-| Stereo Link | 0–100% |
-| SIMD | AVX1, runtime detected; scalar fallback |
-| VST unique ID | `MESA` |
-| VST version integer | `1303` |
-| Parameters | 16 |
-
-## The question behind the engine
-
-MUSE grew out of a longer line of experiments around the same broad listening problem. The earlier projects approached different symptoms: loudness that ignored content, spectral energy that wandered, temporal and spatial instability, and listening fatigue.
-
-MUSE is not a bundle of those processors chained together. It is a new engine built around a more specific central mechanism: **spectral competition and masking**.
+> Which spectral components are currently contributing to the masking of the regions I want to keep perceptually available - and how much of that competition can be reduced without redesigning the mix?
 
 Its guiding principles are:
 
 1. **Analyse before intervening.** The signal is examined in perceptually motivated regions rather than treated as a single broadband level.
 2. **Protect chosen information.** The user defines which broad perceptual regions deserve priority.
 3. **Remove competition rather than manufacture presence.** The main intervention is attenuation of likely maskers, not positive EQ.
-4. **Keep decisions continuous.** Sigmoid curves and time-based smoothing avoid hard threshold switching.
-5. **Preserve channel independence unless asked otherwise.** The default detector is independent for L and R.
-6. **Make the model inspectable.** The engine is deterministic DSP and explicit heuristics, not a black-box neural model.
+4. **Keep decisions continuous.** Sigmoid curves and time-based smoothing avoid brittle on/off decisions.
+5. **Preserve channel independence unless asked otherwise.** The default detector is independent for left and right.
+6. **Make the model inspectable.** MUSE is deterministic DSP built from explicit calculations and heuristics, not a black-box neural model.
 
-## The project lineage
-
-The four projects below are the conceptual family tree around MUSE. Each explored a different dimension of perceptual comfort and signal stability. Their influence is architectural and philosophical; **MUSE does not import their Python code, run them as dependencies, or reproduce their algorithms one-for-one**.
-
-### CALP - content-aware loudness
-
-[**CALP - Content-Aware Loudness Processor**](https://github.com/aston89/CALP-Content-Aware-Loudness-Processor)
-
-CALP explored why a loudness processor should understand the material rather than blindly chase a number. Its analysis considers programme loudness, dynamics, crest factor, transient density and the distribution of energy across broad frequency regions. It uses smooth gain curves and multiband treatment to make loudness adjustment more content-aware.
-
-**What CALP contributed to the thinking behind MUSE:**
-
-- decisions should depend on what the signal contains, not only on raw level;
-- different spectral regions should not automatically receive identical treatment;
-- continuous gain curves are preferable to brittle on/off decisions;
-- preserving the identity and proportions of the source matters more than applying a correction simply because a meter says so.
-
-**What MUSE does differently:** CALP is an offline loudness-oriented workflow with a target-LUFS path and final peak protection. MUSE is a real-time masking processor. It does not chase LUFS, perform programme normalization or include CALP's limiter stage.
-
-### ASIP - local spatial opportunity
-
-[**ASIP - Adaptive Spatial Imaging Processor**](https://github.com/aston89/ASIP-Adaptive-Spatial-Imaging-Processor)
-
-ASIP explored spatial enhancement as a local opportunity problem rather than a global widening command. It analyses Mid/Side information in the STFT domain and builds a time-frequency opportunity field from descriptors such as energy distribution, inter-channel coherence, phase dispersion, transient activity and Side entropy. The intended intervention is a constrained, locally generated spatial layer.
-
-**What ASIP contributed to the thinking behind MUSE:**
-
-- processing should happen only where the signal offers room for it;
-- global transformations can be unnecessarily destructive;
-- local evidence and smooth constraints can be more useful than a single global knob;
-- stereo structure deserves explicit consideration rather than being treated as two unrelated mono files by default.
-
-**What MUSE does differently:** MUSE is not a stereo imager. It does not synthesize a Side layer, widen the image or perform spatial diffusion. Its Stereo Link control blends independent and shared masking evidence; it is not an ASIP-style spatial opportunity field.
-
-### DeFatiguer - perceptual stability over time
-
-[**DeFatiguer - Adaptive Audio Processor**](https://github.com/aston89/DeFatiguer-Adaptive-Audio-Processor)
-
-DeFatiguer approached listening effort as a problem of local instability. Its experimental pipeline uses perceptually grouped spectral information and combines spectral stability, temporal contrast, stereo/phase descriptors and micro-dynamic behaviour into a perceptual stability model. Its correction stage is designed to be conservative and to avoid obvious tonal redesign.
-
-**What DeFatiguer contributed to the thinking behind MUSE:**
-
-- listening comfort is not reducible to a static frequency-response curve;
-- time behaviour matters, including how quickly spectral relationships change;
-- a process can be useful even when the audible change is subtle;
-- the goal can be to reduce unnecessary perceptual effort rather than to make the signal overtly brighter, louder or wider.
-
-**What MUSE does differently:** MUSE does not calculate DeFatiguer's Artifact Stability Field, Temporal Contrast Field or a global fatigue score. It does not claim to measure or guarantee a reduction in human listening fatigue. Its mechanism is narrower: it estimates within-programme spectral masking and attenuates likely contributors.
-
-### SpectralGravity - macro spectral equilibrium
-
-[**SpectralGravity Processor**](https://github.com/aston89/SpectralGravity-Processor)
-
-SpectralGravity explored broad energy stability across Low, Mid and High regions. Its purpose is not loudness maximization but gentle macro-level correction: observe how energy is distributed over time, then apply very small, linked adjustments while protecting stereo structure and tonal identity.
-
-**What SpectralGravity contributed to the thinking behind MUSE:**
-
-- spectral balance is dynamic, not merely a static EQ curve;
-- the distribution of energy matters as much as the absolute amount;
-- small, continuous interventions can be more transparent than large corrective moves;
-- stability and equilibrium can be more valuable than obvious enhancement.
-
-**What MUSE does differently:** SpectralGravity works at a coarse Low/Mid/High level. MUSE works across up to 512 ERB-spaced analysis regions and evaluates masking relationships in a Bark-mapped model. It does not apply SpectralGravity's three-band balancing process.
-
-### What converged in MUSE
-
-The lineage can be summarized as four complementary questions:
-
-| Project | Primary question | Dimension explored |
-|---|---|---|
-| CALP | How should gain respond to the actual content? | Content-aware loudness and dynamics |
-| ASIP | Where is spatial intervention locally admissible? | Spatial opportunity and stereo structure |
-| DeFatiguer | Which instabilities make audio harder to follow over time? | Temporal, spectral and spatial stability |
-| SpectralGravity | How does broad spectral energy move and settle? | Macro spectral equilibrium |
-| **MUSE** | Which regions are masking the regions I want to preserve? | **Within-programme spectral competition** |
-
-MUSE is the point where those explorations meet around one real-time decision engine. It does not attempt to solve every problem addressed by the earlier projects. It concentrates on one mechanism and tries to execute it at high resolution, with controlled timing and predictable gain behaviour.
-
-## What it does - and what it deliberately does not
+## What MUSE does - and what it deliberately does not
 
 ### MUSE does
 
 - split incoming stereo audio into perceptually spaced analysis regions;
 - estimate each region's evolving energy;
 - estimate how energy in other regions may mask preferred target regions;
-- determine which regions contribute to that masking estimate;
+- attribute masking evidence back to likely contributing regions;
 - allocate smooth, bounded attenuation to those likely maskers;
 - preserve preferred regions according to user-defined priorities;
 - maintain independent channel behaviour by default;
-- let the user trade CPU load, spectral resolution and decision cadence.
+- let the user trade CPU load, spectral resolution and decision cadence;
+- optionally constrain the predicted reconstruction response of the current gain profile.
 
 ### MUSE does not
 
 - identify, isolate or separate a singer, instrument or sound source;
 - recognize speech or understand musical arrangement;
 - know which instrument is playing in a given region;
-- create positive per-band EQ boosts;
+- create positive per-region EQ gains;
 - normalize integrated loudness or target LUFS;
-- replace a true-peak limiter or a safety limiter;
+- replace a true-peak limiter or final safety limiter;
 - repair clipping, distortion, poor recording technique or a bad mix;
 - widen the stereo image or synthesize new spatial content;
 - model every form of simultaneous, temporal, binaural or level-dependent masking;
 - predict the response of an individual listener, headphone, loudspeaker or room.
 
-A preset named **Vocal Center** means that the region associated with vocal fundamentals/formants receives higher priority. It does **not** mean that MUSE detects or follows a voice.
+A preset named **Vocal Center** means that the spectral region associated with vocal fundamentals and nearby formants receives higher priority. It does not mean that MUSE detects or follows a voice.
+
+## Project lineage
+
+MUSE grew out of a longer line of experiments around perceptual comfort and signal stability. Their influence is conceptual and architectural: MUSE does not import their code or chain their processors together.
+
+| Project | Earlier question | What carried forward |
+|---|---|---|
+| [CALP - Content-Aware Loudness Processor](https://github.com/aston89/CALP-Content-Aware-Loudness-Processor) | How should gain respond to actual programme content? | Content-aware decisions and smooth, bounded gain changes |
+| [ASIP - Adaptive Spatial Imaging Processor](https://github.com/aston89/ASIP-Adaptive-Spatial-Imaging-Processor) | Where is spatial intervention locally admissible? | Local evidence, constrained intervention and explicit stereo awareness |
+| [DeFatiguer - Adaptive Audio Processor](https://github.com/aston89/DeFatiguer-Adaptive-Audio-Processor) | Which instabilities make audio harder to follow over time? | Listening comfort as a perceptual, time-dependent problem |
+| [SpectralGravity Processor](https://github.com/aston89/SpectralGravity-Processor) | How does broad spectral energy move and settle? | Spectral balance as a dynamic rather than static property |
+
+MUSE concentrates those explorations around one narrower mechanism: **within-programme spectral masking**. It does not claim to measure listening fatigue, create a spatial layer or normalize loudness. Its main intervention is to reduce estimated spectral competition around user-selected priority regions.
 
 ## Inside the engine
 
@@ -247,8 +147,11 @@ PREFERRED-REGION WEIGHTING
 MASKER ATTRIBUTION + SIGMOID DECISION
     │
     ▼
-SUBTRACTIVE GAIN TARGETS
-    │  bounded attenuation, smoothed over time
+SUBTRACTIVE GAIN PROFILE
+    │
+    ▼
+OPTIONAL PREDICTIVE RECONSTRUCTION CHECK
+    │  complex-response scan + selective gain correction
     ▼
 PER-CHANNEL RECONSTRUCTION
     │
@@ -268,17 +171,17 @@ With all region gains set to unity, these complementary components reconstruct t
 
 The selectable modes are 32, 64, 128, 256 and 512 analysis regions. Their centre frequencies are mapped to Bark for the masking model.
 
-**Important terminology:** 512 analysis regions do not mean 512 independent physiological critical bands. They are numerical analysis channels distributed on an ERB scale. More regions provide a finer partition for this particular engine; they do not imply 512 separate biological filters in the ear.
+**Important terminology:** 512 analysis regions do not mean 512 independent physiological critical bands. They are numerical analysis channels distributed on an ERB scale. More regions provide a finer partition for this engine; they do not imply 512 separate biological filters in the ear.
 
 ### 2. The Bark-domain masking estimate
 
-The engine maps each analysis-region centre frequency to Bark and evaluates an asymmetric spreading function. The implemented spreading curve is:
+The engine maps each analysis-region centre frequency to Bark and evaluates an asymmetric spreading function:
 
 \[
 S(\Delta z)=15.81+7.5x-17.5\sqrt{1+x^2},\qquad x=\Delta z+0.474
 \]
 
-where \(\Delta z\) is the Bark-distance between a target region and a candidate masker. Contributions below **−55 dB** are omitted from the sparse tables.
+Here, \(\Delta z\) is the Bark-distance between a target region and a candidate masker. Contributions below **−55 dB** are omitted from the sparse tables.
 
 For each preferred target region, MUSE estimates weighted energy arriving from other regions through that spreading function. It compares the target's own energy with the estimated masking energy, then passes the relationship through smooth logistic functions. This is a practical engineering approximation inspired by auditory-filter and masking concepts - not a complete physiological model of hearing.
 
@@ -300,13 +203,13 @@ These are spectral preference regions, not source labels. Their purpose is to te
 
 ### 4. Masker attribution and subtractive gain
 
-After target regions have been weighted by preference, audibility and estimated maskedness, the engine attributes each target's masking contribution back to candidate masker regions. The contribution of a masker is normalized within the target's masking estimate so that the decision is based on relative contribution, not merely on the fact that a region contains energy.
+After target regions have been weighted by preference, audibility and estimated maskedness, the engine attributes each target's masking contribution back to candidate masker regions. A candidate's contribution is normalized within the target's masking estimate, so the decision is based on relative contribution rather than merely on the fact that a region contains energy.
 
-A sigmoid gate turns the resulting evidence into a gain target. The attenuation budget is controlled by Focus Amount and Maximum Reduction, with the latter capped at **9 dB per analysis region**. Energy Preference protects regions that the user has marked as important.
+A sigmoid gate turns the resulting evidence into a gain target. The attenuation budget is controlled by Focus Amount and Maximum Reduction, with the latter capped at **9 dB per analysis region**. Energy Preference protects regions the user has marked as important.
 
-The gain targets are smoothed sample by sample. The processor does not apply positive per-region gains: individual region gains are bounded at or below unity.
+The processor does not apply positive per-region gains: each region's gain is bounded at or below unity. This is an important property, but it does not by itself guarantee that the sum of the overlapping filter responses will also remain below unity. That reconstruction issue is what the optional guard addresses.
 
-### 5. Stereo behavior
+### 5. Stereo behaviour
 
 MUSE processes the left and right channels independently by default.
 
@@ -314,11 +217,62 @@ MUSE processes the left and right channels independently by default.
 - **Stereo Link = 100%:** the detector uses shared stereo evidence and a common gain curve.
 - **Intermediate values:** local and linked attenuation targets are blended in dB.
 
-The feature controls how masking decisions are linked. It is not a stereo-width parameter and does not create a new Side signal.
+Stereo Link controls how masking decisions are shared. It is not a stereo-width parameter and does not create a new Side signal.
+
+## Predictive Reconstruction Guard
+
+The v1.4.0 source introduces an optional reconstruction-response constraint, exposed in the editor as **Preemptive Anti-Boost**. It addresses a subtle consequence of MUSE's complementary IIR architecture: although no individual region is ever boosted, the complex responses of overlapping regions can add together constructively at some frequencies.
+
+In other words, *subtractive gains do not automatically imply a subtractive total response*. A sufficiently uneven gain profile can create a small reconstructed-response peak even when every individual band gain is at or below 0 dB.
+
+### What it measures
+
+The guard evaluates the **complex frequency response of the complete reconstruction profile**, using the actual filter coefficients and the current set of per-region gains. It scans 4096 frequency intervals from DC to Nyquist (4097 evaluation points, including both endpoints) and records the largest response magnitude.
+
+The internal prediction ceiling is **0.999 linear**, a small margin below unity. If the measured response is already below that ceiling, the profile is left untouched.
+
+### How it corrects the profile
+
+When the scan finds an overshoot, the correction is not immediately applied as a blanket output reduction. The algorithm first identifies which band responses are contributing positively to the magnitude at the measured peak. It then moves those gains down along a constrained correction direction and measures the reconstructed response again.
+
+Only gains that contribute to the overshoot are reduced in this first stage; gains are never raised. If a selective correction is insufficient, the solver can fall back to a uniform scale of the whole gain profile and re-check the result. The fallback is deliberately secondary: it can reduce the overall level, whereas the first stage tries to preserve as much of the original attenuation shape as possible.
+
+A correction is published only when the resulting profile passes the response check. If the solver cannot validate a candidate, it does not publish that candidate as a new corrected profile.
+
+### Why this is a meaningful improvement
+
+A simpler safeguard could respond to every suspected peak by lowering the entire signal. That would be safe in a crude sense, but it would also spend headroom when the actual response profile did not need it. MUSE instead examines the complex sum that the reconstruction filters will produce, finds the frequency at which the profile is most problematic, and starts by attenuating the bands that contribute to that particular peak.
+
+This makes the intervention **profile-aware rather than merely level-aware**. It is designed to preserve the intended subtractive contour while reducing the risk of reconstruction-induced response overshoot. The global fallback remains available for cases where a local adjustment is not sufficient.
+
+### Real-time scheduling
+
+The dense response scan is computationally heavier than the ordinary masking decision. It therefore runs on a separate persistent correction service rather than being performed directly inside the audio callback.
+
+- The service uses a coordinator and a helper worker to split the frequency scan into two ranges.
+- It is enabled only when the system exposes at least **four logical processors** and the correction threads start successfully.
+- Candidate submissions are rate-limited to at most one every **50 ms per channel**.
+- The audio path polls for completed results without waiting for the correction worker. Until a new result is available, the currently active gain target remains in use.
+- Enabling the guard starts from unity gains and crossfades back into the processed signal over approximately 20 ms.
+
+The control is **off by default**. When the required worker service is unavailable, the editor reports that the feature is unavailable and disables the checkbox.
+
+### What it can sound like - and what it cannot promise
+
+The guard does not add saturation, clipping or a waveshaping stage. Its correction is subtractive: it only lowers gains. Nevertheless, an optional constraint can change the audible result, and there are several reasons to listen critically:
+
+1. **Existing distortion can become easier to hear.** If MUSE reduces the material that was masking a clipped transient, a distorted harmonic or a rough recording edge, that defect may become more exposed. The guard has not necessarily created the distortion; it may have reduced the acoustic cover around it.
+2. **The spectral balance can move.** Selective correction changes the relative attenuation of neighbouring regions. In difficult profiles this can make the result slightly darker, leaner or otherwise different from the unguarded contour. The uniform fallback can also lower the overall level.
+3. **The correction follows an evolving profile asynchronously.** The candidate profile changes with the music, while the expensive reconstruction check is rate-limited and computed off the audio thread. During fast spectral changes, the active corrected target can briefly reflect an earlier candidate. This is a deliberate real-time trade-off, not look-ahead processing.
+4. **Time-varying gains can still have audible consequences.** Smoothing reduces abrupt transitions, but fast or highly contrasting material can reveal changes in texture, transient emphasis or spectral motion. A reconstruction-response check does not eliminate every possible modulation artefact.
+
+The most useful way to think about the guard is as a **reconstruction-shape constraint**, not a sound-quality enhancer. It can prevent certain gain profiles from producing a predicted response peak, but it cannot repair distortion already present in the source or guarantee that every output sample or true peak remains below a ceiling.
+
+It is not a true-peak limiter, does not use oversampled waveform peak detection and does not provide a universal mathematical guarantee for every time-varying signal. Its prediction applies to the measured static gain profile on the scanned frequency grid.
 
 ## The controls
 
-The plugin exposes 16 parameters. Factory defaults are conservative starting points; every preset remains editable.
+The plugin exposes **17 parameters**: 16 existing controls (including stepped choices) and one on/off toggle. Factory defaults are conservative starting points; every preset remains editable.
 
 | Control | Range / choices | Factory default | Role |
 |---|---|---:|---|
@@ -338,8 +292,9 @@ The plugin exposes 16 parameters. Factory defaults are conservative starting poi
 | Stereo Link | 0–100% | 0% | Blend between independent and linked decisions |
 | Detector Update | 250–1500 Hz | 1000 Hz | Requested masking-decision refresh rate |
 | Worker Priority | Idle / Below Normal / Normal / Above Normal / Highest / Realtime | Above Normal | Priority control for MUSE worker threads |
+| Preemptive Anti-Boost | Off / On | Off | Enables the predictive reconstruction-response constraint |
 
-**Realtime** also raises the priority class of the host process to REALTIME_PRIORITY_CLASS, not only the MUSE worker threads. Use with caution.
+**Realtime** also raises the priority class of the host process to `REALTIME_PRIORITY_CLASS`, not only the MUSE worker threads. Use with caution.
 
 ### How to think about the main controls
 
@@ -350,10 +305,11 @@ The plugin exposes 16 parameters. Factory defaults are conservative starting poi
 - **Responsiveness** changes the temporal envelope and gain smoothing; it does not set how often the detector runs.
 - **Detector Update** controls how often new masking targets are calculated; it does not replace attack/release smoothing.
 - **Band Resolution** changes analysis granularity and CPU cost. More regions are not automatically better for every source.
+- **Preemptive Anti-Boost** enables the response-profile constraint described above. It is an optional safeguard, not a loudness or true-peak control.
 
 ## The presets
 
-The preset names describe starting configurations, not automatic content recognition.
+Preset names describe starting configurations, not automatic content recognition.
 
 | Preset | Intended starting point | Resolution / detector |
 |---|---|---:|
@@ -366,11 +322,11 @@ The preset names describe starting configurations, not automatic content recogni
 | Dense Mix | Broad preference map for dense material | 512 / 750 Hz |
 | Low CPU | Conservative reduced-cost configuration | 64 / 750 Hz |
 
-A sensible way to explore is to begin with Natural Balance or Factory Default, then increase resolution before increasing Detector Update. The best setting depends on the host, block size, sample rate, processor and material.
+A sensible way to explore is to begin with Natural Balance or Factory Default, then increase resolution before increasing Detector Update. The best setting depends on the host, block size, sample rate, processor, material and whether the reconstruction guard is enabled.
 
 ## Time, tick rate, attack and release
 
-MUSE contains three distinct time domains. They work together, but they are not interchangeable.
+MUSE contains distinct time domains. They work together, but they are not interchangeable.
 
 ### Power-envelope timing
 
@@ -414,9 +370,11 @@ gain_attack_ms = max(1.5 ms,
 
 Gain release remains time-based, with a minimum bound that also respects the decision interval. This avoids a gain curve racing ahead of stale decision data. It does not remove the sample-and-hold nature of the detector: a new change can wait up to one decision interval for the next target refresh.
 
+The reconstruction guard has its own, slower scheduling cadence: it submits a candidate at most once every 50 ms per channel and consumes completed results asynchronously. Its cadence is independent of Detector Update.
+
 ## The parallel engine
 
-MUSE uses a bounded, persistent worker architecture. It does not create a new thread for each sample, band or detector tick.
+MUSE uses bounded, persistent workers. It does not create a new thread for each sample, band or detector tick.
 
 ### Channel workers
 
@@ -425,11 +383,11 @@ Two persistent workers handle the sample-recursive channel paths:
 - one worker owns the left-channel filter/envelope/gain/synthesis state;
 - one worker owns the right-channel state.
 
-The filter bank itself is recursive across time for a given channel, so consecutive samples from that channel remain in order.
+The filter bank is recursive across time for a given channel, so consecutive samples from that channel remain in order.
 
 ### Decision workers
 
-On systems exposing at least four logical processors, the plugin attempts to create four additional persistent decision workers - two associated with the left-channel worker and two with the right-channel worker. They are used for the 256- and 512-region decision calculations. At lower resolutions the decision work remains serial to avoid unnecessary task overhead.
+On systems exposing at least four logical processors, the plugin attempts to create four additional persistent decision workers - two associated with each channel worker. They are used for the 256- and 512-region decision calculations. At lower resolutions the decision work remains serial to avoid unnecessary task overhead.
 
 The decision stage is split into independent ranges:
 
@@ -438,19 +396,25 @@ The decision stage is split into independent ranges:
 
 A transposed CSR spreading table makes the second phase masker-centric: each worker owns its own masker range and writes to disjoint evidence/gain positions. No atomic accumulation into shared masker cells is required.
 
+### Reconstruction workers
+
+When enabled and available, the reconstruction guard adds a persistent coordinator and helper thread. They divide the dense response scan into two frequency ranges. The audio path uses non-blocking result access; it does not wait for the full scan to finish.
+
 ### Block scheduling
 
 At **Stereo Link = 0%**, the coordinator prepares a bounded control-snapshot schedule for a block segment, submits one whole-channel job to each channel worker, then waits for both. The detector still refreshes at the scheduled tick positions; it is not reduced to one decision per host block. A segment is bounded to at most 32,768 samples.
 
 This removes the old host-callback wake/wait cycle at every decision tick. The decision workers still have internal phase barriers because the masker phase consumes the target phase's results.
 
-At **Stereo Link above 0%**, v1.3 retains the coordinated linked-detector path rather than changing the timing semantics of the shared evidence calculation. Local decision work can still use the decision workers at 256/512 regions, but the shared linked path remains more tightly coordinated.
+At **Stereo Link above 0%**, the coordinated linked-detector path is retained rather than changing the timing semantics of the shared evidence calculation. Local decision work can still use decision workers at 256/512 regions, but the shared linked path remains more tightly coordinated.
 
-### SIMD
+### SIMD and denormal handling
 
 The optional AVX1 kernels process eight 32-bit floating-point lanes per 256-bit vector for the filter-bank and power-envelope operations. Runtime dispatch checks CPU AVX support and the operating-system state required to use AVX safely.
 
-There is deliberately no AVX2, FMA or AVX-512 requirement. A baseline scalar x64 path remains available when AVX1 is not usable. The project targets useful parallel scheduling and AVX1 on a wide range of CPUs rather than requiring a newer instruction set.
+There is deliberately no AVX2, FMA or AVX-512 requirement. A baseline scalar x64 path remains available when AVX1 is not usable.
+
+The DSP also establishes **FTZ/DAZ** (Flush-To-Zero / Denormals-Are-Zero) while processing. Persistent workers set the mode for their own thread lifetime; host-owned callback threads use a scoped mode that restores the incoming MXCSR state before returning to the host. This avoids denormal slowdowns without permanently changing the host thread's floating-point environment.
 
 ## Reconstruction, response and signal integrity
 
@@ -458,9 +422,9 @@ The analysis bank is complementary: when all region gains are unity, the input i
 
 That distinction matters. Individual per-region gains are never greater than unity, but this fact alone does **not** prove that every possible combination of overlapping complex responses has a total magnitude at or below 0 dB at every frequency.
 
-The regression suite checks the complex transfer function across 4096 frequency points for engine-generated profiles at all five resolutions, plus eight deliberately varied 512-region profiles (alternating, notched, stepped and smooth). The selected synthetic profiles are constrained to a peak no greater than 1.02 linear, approximately +0.17 dB.
+With the reconstruction guard disabled, MUSE retains the ordinary subtractive gain path. The regression suite checks representative engine-generated and deliberately varied gain profiles, but those tests are not a universal bound for every possible profile.
 
-This is a regression envelope for the tested profiles - **not** a universal limiter, not a proof for all arbitrary gain profiles and not a guarantee about every time-varying transient. No global output attenuation was added because a generic worst-case bound would have reduced level even when the measured profile was already below unity.
+With the guard enabled, candidate profiles are measured on a dense 4096-interval frequency grid and selectively corrected toward a predicted peak magnitude no greater than **0.999 linear**. This is a constraint on the measured static reconstruction response, not a limiter on the rendered waveform. Time-varying gain trajectories and inter-sample true peaks remain outside that guarantee.
 
 A resolution change resets the relevant filter state and crossfades back in over approximately 20 ms. This is a transition, not 20 ms of inserted audio latency. The VST reports zero plugin delay and uses a causal IIR processing path without look-ahead.
 
@@ -471,6 +435,7 @@ A resolution change resets the relevant filter state and crossfades back in over
 - Stereo float input/output.
 - C++17 source build.
 - AVX1 is optional; the scalar fallback is retained.
+- The reconstruction guard requires at least four logical processors and successful startup of its worker service.
 - Equalizer APO is the primary target host used during development.
 
 The plugin does not expose a double-precision VST processing callback. The build workflow fetches the VST2 interface headers from [Xaymar/vst2sdk](https://github.com/Xaymar/vst2sdk) at tag `v0.4.0`; those headers are fetched during the build and are not copied into this repository.
@@ -483,6 +448,7 @@ The plugin does not expose a double-precision VST processing callback. The build
 4. Rescan or restart the host so it loads the current DLL.
 5. Start with Factory Default or Natural Balance. Set Stereo Link to 0% unless linked behaviour is specifically desired.
 6. Increase resolution and Detector Update gradually while monitoring real-time CPU load and listening for dropouts.
+7. Treat Preemptive Anti-Boost as an optional quality constraint. First establish a stable baseline, then compare it enabled and disabled at matched listening levels.
 
 A practical high-resolution starting point is 256 regions at 1000–1250 Hz. 512 regions are available as an experimental maximum-resolution mode. The Dense Mix preset intentionally starts at 512 / 750 Hz; on a capable system, higher detector settings can be explored separately.
 
@@ -509,19 +475,12 @@ GitHub Actions performs the Windows x64 build:
 
 All MSVC compile steps explicitly use `/utf-8`. Preset menu em dashes are represented by C++ universal character escapes (`\u2014`) so the labels do not depend on the Windows machine's active ANSI code page.
 
-To run the same core regression suite locally from an x64 Native Tools Command Prompt for Visual Studio, the essential commands are:
+To run the core regression suite locally from an x64 Native Tools Command Prompt for Visual Studio:
 
 ```powershell
 New-Item -ItemType Directory -Force build | Out-Null
-
-cl /nologo /std:c++17 /O2 /W4 /permissive- /EHsc /utf-8 `
-  /c /DMUSE_AVX_KERNEL /arch:AVX muse_perceptual.cpp `
-  /Fo:build/muse_avx.obj
-
-cl /nologo /std:c++17 /O2 /W4 /permissive- /EHsc /utf-8 `
-  /DMUSE_SELF_TEST muse_perceptual.cpp build/muse_avx.obj `
-  /Fe:build/muse_tests.exe
-
+cl /nologo /std:c++17 /O2 /W4 /permissive- /EHsc /utf-8 /c /DMUSE_AVX_KERNEL /arch:AVX muse_perceptual.cpp /Fo:build/muse_avx.obj
+cl /nologo /std:c++17 /O2 /W4 /permissive- /EHsc /utf-8 /DMUSE_SELF_TEST muse_perceptual.cpp build/muse_avx.obj /Fe:build/muse_tests.exe
 .\build\muse_tests.exe
 ```
 
@@ -529,20 +488,22 @@ The plugin DLL build additionally needs the fetched `vst.h` include directory an
 
 ## Validation and field notes
 
-The v1.3 regression suite contains **85 checks**. The documented local development validation is:
+The v1.4.0 source's self-test harness currently reports **96 checks**. A local GCC C++17 build and run of the uploaded source completed with **96/96 checks passed** during this README update.
 
-| Validation | Result |
-|---|---:|
-| GCC optimized DSP suite | 85/85 passed |
-| Clang optimized DSP suite | 85/85 passed |
-| AddressSanitizer + UndefinedBehaviorSanitizer | 85/85 passed |
-| ThreadSanitizer | 85/85 passed |
+The suite covers:
 
-The suite covers the five resolutions, unity reconstruction, CSR and transposed-CSR integrity, detector-rate quantization, attack/release timing, block/sample consistency, irregular host block sizes, serial/parallel decision parity, Stereo Link behaviour and selected complex-response regression profiles.
+- FTZ/DAZ activation and restoration, including worker-thread behaviour;
+- all five analysis resolutions and unity reconstruction;
+- CSR and transposed-CSR integrity;
+- detector-rate quantization and attack/release timing;
+- block/sample consistency and irregular host block sizes;
+- serial/parallel decision parity and Stereo Link behaviour;
+- selected complex-response profiles;
+- dense response scanning and correction of alternating, smooth-notch and narrow-notch profiles at every supported resolution.
 
-**Maintainer field report:** MUSE v1.3 has been reported running in Equalizer APO at 512 regions and a requested 1500 Hz Detector Update without dropouts, with processing activity observed across four CPU cores. This is a result on one target system, not a universal performance guarantee or a published benchmark. Actual CPU use and scheduling depend on the host, block size, processor topology, background load and sample rate.
+The portable `MUSE_SELF_TEST` harness validates DSP calculations and the deterministic response-correction routine. It does **not** replace a clean Windows MSVC build, a live VST host test or dedicated validation of the Win32 correction-service lifecycle and its real-time scheduling under load. Those should be checked by the repository's Windows build workflow and field testing.
 
-The Windows MSVC build and live Win32 worker lifecycle should be verified by GitHub Actions for each clean repository build. The in-process GCC/Clang test harness validates the DSP and parallel decision calculations; it does not replace a live Windows host test.
+Maintainer field reports from earlier MUSE revisions are system-specific observations, not universal performance guarantees or published benchmarks. Actual CPU use and scheduling depend on the host, block size, processor topology, background load, sample rate, resolution and whether the reconstruction guard is enabled.
 
 ## Known limitations
 
@@ -551,7 +512,8 @@ The Windows MSVC build and live Win32 worker lifecycle should be verified by Git
 - Bark spreading, target weighting, masker attribution and gain allocation are psychoacoustically motivated engineering heuristics, not a direct implementation of one published auditory model.
 - The model does not reproduce all temporal, binaural, level-dependent or listener-specific masking effects.
 - No global LUFS target, true-peak limiter, loudness normalizer or final output safety limiter is included.
-- Per-region attenuation does not mathematically guarantee a total response at or below 0 dB for every possible gain profile; see [Reconstruction, response and signal integrity](#reconstruction-response-and-signal-integrity).
+- The reconstruction guard constrains a static predicted response profile on a finite frequency grid; it does not prove a ceiling for every time-varying waveform or inter-sample peak.
+- Asynchronous guard updates can lag rapidly changing candidate profiles; the previous accepted target remains active until a new result is ready.
 - 512 regions are computationally expensive and are not automatically the best choice for every source or host.
 - Stereo Link above 0% retains the coordinated path; the block-batched independent path is most efficient at 0%.
 - A requested Detector Update rate is quantized to integer sample intervals.
@@ -581,7 +543,7 @@ MUSE uses established psychoacoustic ideas as foundations, then adds its own eng
 1. **Glasberg, B. R. & Moore, B. C. J. (1990).** “Derivation of auditory filter shapes from notched-noise data.” *Hearing Research*, 47(1–2), 103–138. [doi:10.1016/0378-5955(90)90170-T](https://doi.org/10.1016/0378-5955(90)90170-T). Experimental derivation of auditory-filter shapes and frequency-dependent selectivity.
 2. **Schroeder, M. R., Atal, B. S. & Hall, J. L. (1979).** “Optimizing digital speech coders by exploiting masking properties of the human ear.” *Journal of the Acoustical Society of America*, 66, 1647–1652. [doi:10.1121/1.383662](https://doi.org/10.1121/1.383662). A foundational example of using auditory masking properties in signal-processing decisions.
 
-The ERB-spaced filter bank and Bark-domain spreading are psychoacoustically motivated. The exact target curves, preference combination, normalized masker attribution and attenuation budget are MUSE-specific design choices.
+The ERB-spaced filter bank and Bark-domain spreading are psychoacoustically motivated. The exact target curves, preference combination, normalized masker attribution, attenuation budget and reconstruction constraint are MUSE-specific engineering choices.
 
 ---
 
