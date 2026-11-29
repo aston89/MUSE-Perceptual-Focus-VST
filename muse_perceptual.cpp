@@ -1,5 +1,5 @@
 /*
- * MUSE Perceptual Focus v1.4.0 (FTZ/DAZ, AVX1, parallel workers, predictive anti-boost guard)
+ * MUSE Perceptual Focus v1.4.1 (FTZ/DAZ, AVX1, parallel workers, predictive anti-boost guard)
  * Real-time, subtractive, preference-guided self-masking processor.
  * Build the baseline source normally. Compile this same file once more with
  * /DMUSE_AVX_KERNEL /arch:AVX to produce the optional AVX1 kernel object.
@@ -316,7 +316,7 @@ constexpr int kPredictionFrequencyPoints = 4096;
 constexpr double kPredictionCeiling = 0.999;
 struct ResponsePeak {
     double magnitude = 1.0;
-    int frequencyIndex = 0;
+    double frequencyIndex = 0.0;
     double real = 1.0;
     double imag = 0.0;
 };
@@ -334,6 +334,71 @@ inline std::complex<double> lowpassResponse(const FilterCoefficients& filters,
         1.0 + static_cast<double>(filters.a1[k]) * z1 +
         static_cast<double>(filters.a2[k]) * z2;
     return numerator / denominator;
+}
+
+inline ResponsePeak measureResponseAtFrequencyIndex(
+    const FilterCoefficients& filters, int bandCount,
+    const std::array<float, kMaxBands>& gains, double frequencyIndex) noexcept {
+    const double omega = kPi * frequencyIndex /
+                         static_cast<double>(kPredictionFrequencyPoints);
+    const std::complex<double> z1(std::cos(omega), -std::sin(omega));
+    const std::complex<double> z2 = z1 * z1;
+    std::complex<double> response(gains[static_cast<std::size_t>(bandCount - 1)], 0.0);
+    for (int i = 0; i < bandCount - 1; ++i) {
+        const std::size_t k = static_cast<std::size_t>(i);
+        const double delta = static_cast<double>(gains[k] - gains[k + 1]);
+        if (std::abs(delta) <= 1.0e-12) continue;
+        response += delta * lowpassResponse(filters, i, z1, z2);
+    }
+    return ResponsePeak{std::abs(response), frequencyIndex,
+                        response.real(), response.imag()};
+}
+
+inline ResponsePeak refineResponsePeak(
+    const FilterCoefficients& filters, int bandCount,
+    const std::array<float, kMaxBands>& gains, ResponsePeak peak) noexcept {
+    constexpr double kGoldenRatio = 0.6180339887498948482;
+    constexpr int kRefinementIterations = 20;
+    const double center = std::max(0.0, std::min(
+        static_cast<double>(kPredictionFrequencyPoints), peak.frequencyIndex));
+    double lower = std::max(0.0, center - 1.0);
+    double upper = std::min(static_cast<double>(kPredictionFrequencyPoints), center + 1.0);
+    if (upper <= lower) return measureResponseAtFrequencyIndex(
+        filters, bandCount, gains, center);
+
+    ResponsePeak best = measureResponseAtFrequencyIndex(
+        filters, bandCount, gains, center);
+    double leftIndex = upper - kGoldenRatio * (upper - lower);
+    double rightIndex = lower + kGoldenRatio * (upper - lower);
+    ResponsePeak left = measureResponseAtFrequencyIndex(
+        filters, bandCount, gains, leftIndex);
+    ResponsePeak right = measureResponseAtFrequencyIndex(
+        filters, bandCount, gains, rightIndex);
+    if (left.magnitude > best.magnitude) best = left;
+    if (right.magnitude > best.magnitude) best = right;
+
+    for (int iteration = 0; iteration < kRefinementIterations; ++iteration) {
+        if (left.magnitude < right.magnitude) {
+            lower = leftIndex;
+            leftIndex = rightIndex;
+            left = right;
+            rightIndex = lower + kGoldenRatio * (upper - lower);
+            right = measureResponseAtFrequencyIndex(
+                filters, bandCount, gains, rightIndex);
+            if (right.magnitude > best.magnitude) best = right;
+        } else {
+            upper = rightIndex;
+            rightIndex = leftIndex;
+            right = left;
+            leftIndex = upper - kGoldenRatio * (upper - lower);
+            left = measureResponseAtFrequencyIndex(
+                filters, bandCount, gains, leftIndex);
+            if (left.magnitude > best.magnitude) best = left;
+        }
+    }
+    const ResponsePeak midpoint = measureResponseAtFrequencyIndex(
+        filters, bandCount, gains, 0.5 * (lower + upper));
+    return midpoint.magnitude > best.magnitude ? midpoint : best;
 }
 
 inline ResponsePeak measureMaximumResponseRange(
@@ -362,7 +427,7 @@ inline ResponsePeak measureMaximumResponseRange(
         const double magnitude = std::abs(response);
         if (magnitude > peak.magnitude) {
             peak.magnitude = magnitude;
-            peak.frequencyIndex = bin;
+            peak.frequencyIndex = static_cast<double>(bin);
             peak.real = response.real();
             peak.imag = response.imag();
         }
@@ -389,9 +454,12 @@ inline bool constrainGainProfile(const FilterCoefficients& filters, int bandCoun
     if (bandCount < 2 || bandCount > static_cast<int>(kMaxBands)) return false;
     const auto scan = [measure, measureContext, &filters, bandCount](
         const std::array<float, kMaxBands>& profile) noexcept {
-        return measure != nullptr
+        const ResponsePeak sampled = measure != nullptr
             ? measure(measureContext, filters, bandCount, profile)
             : measureMaximumResponse(filters, bandCount, profile);
+        return std::isfinite(sampled.magnitude)
+            ? refineResponsePeak(filters, bandCount, profile, sampled)
+            : sampled;
     };
     for (int i = 0; i < bandCount; ++i)
         gains[static_cast<std::size_t>(i)] =
@@ -797,7 +865,8 @@ public:
         int mode, const std::array<float, kMaxBands>& gains) const noexcept {
         mode = std::max(0, std::min(4, mode));
         const BandConfiguration& config = configurations_[static_cast<std::size_t>(mode)];
-        return measureMaximumResponse(config.filters, config.bandCount, gains).magnitude;
+        return refineResponsePeak(config.filters, config.bandCount, gains,
+            measureMaximumResponse(config.filters, config.bandCount, gains)).magnitude;
     }
     bool constrainGainProfileForMode(int mode, std::array<float, kMaxBands>& gains,
                                      bool& usedGlobalFallback) const noexcept {
@@ -2378,8 +2447,10 @@ private:
     public:
         bool start() noexcept {
             if (GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) < 4) return false;
-            for (auto& tick : lastSubmitTick_)
-                tick.store(0, std::memory_order_relaxed);
+            for (std::size_t i = 0; i < lastSubmitTick_.size(); ++i) {
+                lastSubmitTick_[i].store(0, std::memory_order_relaxed);
+                latestRequestedGeneration_[i].store(0, std::memory_order_relaxed);
+            }
             workEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
             helperWorkEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
             helperDoneEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -2459,6 +2530,8 @@ private:
             request.bandCount = bandCount;
             request.configurationGeneration = configurationGeneration;
             request.generation = ++nextGeneration_[index];
+            latestRequestedGeneration_[index].store(
+                request.generation, std::memory_order_release);
             request.filters = filters;
             request.gains = gains;
             pending_[index] = true;
@@ -2472,9 +2545,12 @@ private:
             if (!TryAcquireSRWLockExclusive(&resultLock_)) return false;
             const std::size_t index = static_cast<std::size_t>(channel);
             const Result& result = results_[index];
+            const uint64_t latestRequested =
+                latestRequestedGeneration_[index].load(std::memory_order_acquire);
             const bool available = result.ready && result.mode == mode &&
                 result.bandCount == bandCount &&
                 result.configurationGeneration == configurationGeneration &&
+                result.generation == latestRequested &&
                 result.generation > consumedGeneration_[index];
             if (available) {
                 gains = result.gains;
@@ -2604,6 +2680,7 @@ private:
         std::atomic<bool> coordinatorStopping_{false};
         std::atomic<bool> helperStopping_{false};
         std::array<std::atomic<ULONGLONG>, 2> lastSubmitTick_{};
+        std::array<std::atomic<uint64_t>, 2> latestRequestedGeneration_{};
         SRWLOCK requestLock_ = SRWLOCK_INIT;
         SRWLOCK resultLock_ = SRWLOCK_INIT;
         std::array<Request, 2> requests_{};
