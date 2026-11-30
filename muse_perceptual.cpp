@@ -1,5 +1,5 @@
 /*
- * MUSE Perceptual Focus v1.4.2 (FTZ/DAZ, selectable AVX1, parallel workers, predictive anti-boost guard)
+ * MUSE Perceptual Focus v1.4.3 (FTZ/DAZ, selectable AVX1, parallel workers, predictive anti-boost guard)
  * Real-time, subtractive, preference-guided self-masking processor.
  * Build the baseline source normally. Compile this same file once more with
  * /DMUSE_AVX_KERNEL /arch:AVX to produce the optional AVX1 kernel object.
@@ -1762,7 +1762,7 @@ int main() {
           std::abs(editorNormalized - 0.75f) < 1.0e-6f,
           "resolution editor snaps to the requested band count");
     check(!normalizeParameterEditorValue(15, 50.0, editorNormalized),
-          "worker priority editor rejects numeric input");
+          "process priority editor rejects numeric input");
     check(Parameters{}.stereoLink == 0.0, "Stereo Link factory default is independent (0%)");
     check(std::abs(Parameters{}.detectorRateHz - 1000.0) < 1.0e-9,
           "detector refresh factory default is 1000 Hz");
@@ -2344,29 +2344,34 @@ constexpr int kEditorFirstRowY = 112;
 constexpr int kEditorRowHeight = 39;
 constexpr wchar_t kEditorClassName[] = L"muse_Perceptual_v134_Editor";
 
-// Worker priority levels: Idle, Below Normal, Normal, Above Normal, Highest, Realtime
-constexpr int kWorkerPriorityLevels = 6;
-constexpr std::array<const wchar_t*, kWorkerPriorityLevels> kWorkerPriorityNames = {
-    L"Idle", L"Below Normal", L"Normal", L"Above Normal", L"Highest", L"Realtime"
+// Process priority levels: Idle, Below Normal, Normal, Above Normal, Highest
+constexpr int kProcessPriorityLevels = 5;
+constexpr int kDefaultProcessPriorityLevel = 2;
+constexpr std::array<const wchar_t*, kProcessPriorityLevels> kProcessPriorityNames = {
+    L"Idle", L"Below Normal", L"Normal", L"Above Normal", L"Highest"
 };
-constexpr std::array<int, kWorkerPriorityLevels> kWorkerPriorityValues = {
-    THREAD_PRIORITY_IDLE, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
-    THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL
+constexpr std::array<DWORD, kProcessPriorityLevels> kProcessPriorityClasses = {
+    IDLE_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+    ABOVE_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS
 };
+static_assert(kProcessPriorityClasses.size() == 5, "Exactly five non-realtime priority levels");
+static_assert(kProcessPriorityClasses[4] == HIGH_PRIORITY_CLASS,
+              "Highest must use the high process priority class");
+static_assert(kDefaultProcessPriorityLevel == 2, "Normal is the default process priority");
 
-inline int normalizedToWorkerPriority(float v) noexcept {
+inline int normalizedToProcessPriority(float v) noexcept {
     v = clampf(v, 0.0f, 1.0f);
-    int level = static_cast<int>(std::lround(v * static_cast<float>(kWorkerPriorityLevels - 1)));
-    return std::max(0, std::min(kWorkerPriorityLevels - 1, level));
+    int level = static_cast<int>(std::lround(v * static_cast<float>(kProcessPriorityLevels - 1)));
+    return std::max(0, std::min(kProcessPriorityLevels - 1, level));
 }
-inline float workerPriorityToNormalized(int level) noexcept {
-    level = std::max(0, std::min(kWorkerPriorityLevels - 1, level));
-    return static_cast<float>(level) / static_cast<float>(kWorkerPriorityLevels - 1);
+inline float processPriorityToNormalized(int level) noexcept {
+    level = std::max(0, std::min(kProcessPriorityLevels - 1, level));
+    return static_cast<float>(level) / static_cast<float>(kProcessPriorityLevels - 1);
 }
-inline int workerPriorityNameToLevel(const wchar_t* name) noexcept {
+inline int processPriorityNameToLevel(const wchar_t* name) noexcept {
     if (name == nullptr) return -1;
-    for (int i = 0; i < kWorkerPriorityLevels; ++i) {
-        if (_wcsicmp(name, kWorkerPriorityNames[static_cast<std::size_t>(i)]) == 0)
+    for (int i = 0; i < kProcessPriorityLevels; ++i) {
+        if (_wcsicmp(name, kProcessPriorityNames[static_cast<std::size_t>(i)]) == 0)
             return i;
     }
     return -1;
@@ -2376,12 +2381,13 @@ constexpr std::array<const wchar_t*, kParameterCount> kParameterNamesWide = {
     L"Focus Amount", L"Mask Sensitivity", L"Sigmoid Softness", L"Maximum Reduction",
     L"Energy Preference", L"Body", L"Vocal", L"Presence", L"Articulation", L"Air",
     L"Focus Width", L"Responsiveness", L"Band Resolution", L"Stereo Link", L"Detector Update",
-    L"Worker Priority", L"Preemptive Anti-Boost", L"Use AVX1"
+    L"Process Priority", L"Preemptive Anti-Boost", L"Use AVX1"
 };
 constexpr std::array<const char*, kParameterCount> kParameterNames = {
     "Focus Amount", "Mask Sensitivity", "Sigmoid Softness", "Maximum Reduction",
     "Energy Preference", "Body", "Vocal", "Presence", "Articulation", "Air",
     "Focus Width", "Responsiveness", "Band Resolution", "Stereo Link", "Detector Update",
+    // Keep this VST parameter name stable for saved Equalizer APO configurations.
     "Worker Priority", "Preemptive Anti-Boost", "Use AVX1"
 };
 constexpr std::array<const char*, kParameterCount> kParameterLabels = {
@@ -2443,14 +2449,12 @@ public:
                                             &takeBoostCorrection,
                                             &boostCorrection_);
         startParallelWorkers();
-        applyWorkerPriority();
+        applyProcessPriority();
     }
     ~MuseEsPerceptualPlugin() noexcept {
-        if (savedProcessPriorityClass_ != 0)
-            SetPriorityClass(GetCurrentProcess(), savedProcessPriorityClass_);
-        savedProcessPriorityClass_ = 0;
         stopParallelWorkers();
         boostCorrection_.stop();
+        releaseProcessPriorityClass(this);
         closeEditor();
     }
     vst_effect_t* effect() noexcept { return &effect_; }
@@ -2575,8 +2579,11 @@ private:
 
         void setPriority(int priority) noexcept {
             const int safePriority = std::min(priority, THREAD_PRIORITY_ABOVE_NORMAL);
-            if (coordinatorThread_ != nullptr) SetThreadPriority(coordinatorThread_, safePriority);
-            if (helperThread_ != nullptr) SetThreadPriority(helperThread_, safePriority);
+            if (coordinatorThread_ != nullptr &&
+                !SetThreadPriority(coordinatorThread_, safePriority))
+                OutputDebugStringW(L"MUSE: setting the anti-boost coordinator priority failed.\n");
+            if (helperThread_ != nullptr && !SetThreadPriority(helperThread_, safePriority))
+                OutputDebugStringW(L"MUSE: setting the anti-boost helper priority failed.\n");
         }
 
         void submit(int channel, int mode, int bandCount, uint64_t configurationGeneration,
@@ -2918,8 +2925,6 @@ private:
             stopParallelWorkers();
             return;
         }
-        for (auto& worker : workers_)
-            SetThreadPriority(worker.thread, THREAD_PRIORITY_ABOVE_NORMAL);
         parallelWorkerReady_ = true;
 
         // Four additional persistent workers are useful on 4+ logical CPUs.
@@ -3017,30 +3022,94 @@ private:
         (void)self->workers_[1].completedGeneration.load(std::memory_order_acquire);
     }
 
-    void applyWorkerPriority() noexcept {
-        const int level = normalizedToWorkerPriority(
+    void applyProcessPriority() noexcept {
+        const int level = normalizedToProcessPriority(
             parameters_[15].load(std::memory_order_acquire));
-        const int priority = kWorkerPriorityValues[static_cast<std::size_t>(level)];
-        HANDLE process = GetCurrentProcess();
-        if (level == kWorkerPriorityLevels - 1) {
-            if (savedProcessPriorityClass_ == 0) {
-                const DWORD currentClass = GetPriorityClass(process);
-                if (SetPriorityClass(process, REALTIME_PRIORITY_CLASS))
-                    savedProcessPriorityClass_ = currentClass;
-            } else {
-                SetPriorityClass(process, REALTIME_PRIORITY_CLASS);
-            }
-        } else if (savedProcessPriorityClass_ != 0) {
-            SetPriorityClass(process, savedProcessPriorityClass_);
-            savedProcessPriorityClass_ = 0;
-        }
         for (auto& worker : workers_) {
-            if (worker.thread != nullptr) SetThreadPriority(worker.thread, priority);
+            if (worker.thread != nullptr &&
+                !SetThreadPriority(worker.thread, THREAD_PRIORITY_NORMAL))
+                OutputDebugStringW(L"MUSE: setting an audio worker to normal priority failed.\n");
             for (auto& decision : worker.decisionWorkers) {
-                if (decision.thread != nullptr) SetThreadPriority(decision.thread, priority);
+                if (decision.thread != nullptr &&
+                    !SetThreadPriority(decision.thread, THREAD_PRIORITY_NORMAL))
+                    OutputDebugStringW(L"MUSE: setting a decision worker to normal priority failed.\n");
             }
         }
-        boostCorrection_.setPriority(priority);
+        boostCorrection_.setPriority(THREAD_PRIORITY_NORMAL);
+        requestProcessPriorityClass(this, kProcessPriorityClasses[static_cast<std::size_t>(level)]);
+    }
+
+    static MuseEsPerceptualPlugin* latestPriorityRequest() noexcept {
+        MuseEsPerceptualPlugin* latest = nullptr;
+        for (auto* instance = priorityInstances_; instance != nullptr;
+             instance = instance->priorityNext_) {
+            if (latest == nullptr || instance->priorityWriteOrder_ > latest->priorityWriteOrder_)
+                latest = instance;
+        }
+        return latest;
+    }
+
+    // Priority is process-wide; the most recently changed active VST instance wins.
+    static void requestProcessPriorityClass(
+        MuseEsPerceptualPlugin* instance, DWORD requestedClass) noexcept {
+        if (instance == nullptr) return;
+        AcquireSRWLockExclusive(&priorityLock_);
+        const bool firstInstance = priorityInstances_ == nullptr;
+        if (!instance->priorityRegistered_) {
+            if (firstInstance && savedProcessPriorityClass_ == 0) {
+                savedProcessPriorityClass_ = GetPriorityClass(GetCurrentProcess());
+                if (savedProcessPriorityClass_ == 0) {
+                    OutputDebugStringW(
+                        L"MUSE: could not read the host process priority; process priority unchanged.\n");
+                    ReleaseSRWLockExclusive(&priorityLock_);
+                    return;
+                }
+            }
+            instance->priorityNext_ = priorityInstances_;
+            priorityInstances_ = instance;
+            instance->priorityRegistered_ = true;
+            instance->priorityWriteOrder_ =
+                firstInstance ? ++priorityWriteOrderCounter_ : 0;
+        } else {
+            instance->priorityWriteOrder_ = ++priorityWriteOrderCounter_;
+        }
+        instance->requestedProcessPriorityClass_ = requestedClass;
+
+        MuseEsPerceptualPlugin* latest = latestPriorityRequest();
+        if (latest != nullptr &&
+            !SetPriorityClass(GetCurrentProcess(), latest->requestedProcessPriorityClass_))
+            OutputDebugStringW(L"MUSE: applying the requested host process priority failed.\n");
+        ReleaseSRWLockExclusive(&priorityLock_);
+    }
+
+    static void releaseProcessPriorityClass(MuseEsPerceptualPlugin* instance) noexcept {
+        if (instance == nullptr) return;
+        AcquireSRWLockExclusive(&priorityLock_);
+        if (!instance->priorityRegistered_) {
+            ReleaseSRWLockExclusive(&priorityLock_);
+            return;
+        }
+        MuseEsPerceptualPlugin** link = &priorityInstances_;
+        while (*link != nullptr && *link != instance)
+            link = &(*link)->priorityNext_;
+        if (*link == instance) *link = instance->priorityNext_;
+        instance->priorityNext_ = nullptr;
+        instance->priorityRegistered_ = false;
+        instance->priorityWriteOrder_ = 0;
+
+        if (priorityInstances_ == nullptr) {
+            if (savedProcessPriorityClass_ != 0 &&
+                SetPriorityClass(GetCurrentProcess(), savedProcessPriorityClass_))
+                savedProcessPriorityClass_ = 0;
+            else if (savedProcessPriorityClass_ != 0)
+                OutputDebugStringW(L"MUSE: restoring the host process priority failed.\n");
+        } else {
+            MuseEsPerceptualPlugin* latest = latestPriorityRequest();
+            if (latest != nullptr &&
+                !SetPriorityClass(GetCurrentProcess(), latest->requestedProcessPriorityClass_))
+                OutputDebugStringW(L"MUSE: restoring the remaining process priority request failed.\n");
+        }
+        ReleaseSRWLockExclusive(&priorityLock_);
     }
 
     void setDefaults() noexcept {
@@ -3059,7 +3128,7 @@ private:
         parameters_[12].store(0.25f); // 64 bands default (five discrete resolutions)
         parameters_[13].store(0.0f); // independent L/R by default
         parameters_[14].store(normalizeLinear(1000.0, 250.0, 1500.0)); // 1 kHz default detector cadence
-        parameters_[15].store(workerPriorityToNormalized(3)); // Above Normal (matches v1.3.2 behavior)
+        parameters_[15].store(processPriorityToNormalized(kDefaultProcessPriorityLevel));
         parameters_[kAntiBoostParameterIndex].store(0.0f);
         parameters_[kAvxParameterIndex].store(engine_.avxSupported() ? 1.0f : 0.0f);
     }
@@ -3142,7 +3211,11 @@ private:
         case 10: std::swprintf(dst, cap, L"%.2f Bark", denormalize(n, 0.35, 4.0)); break;
         case 12: std::swprintf(dst, cap, L"%d bands", resolutionBandCount(normalizedToResolution(static_cast<float>(n)))); break;
         case 14: std::swprintf(dst, cap, L"%.0f Hz", denormalize(n, 250.0, 1500.0)); break;
-        case 15: std::swprintf(dst, cap, L"%ls", kWorkerPriorityNames[static_cast<std::size_t>(normalizedToWorkerPriority(static_cast<float>(n)))]); break;
+        case 15:
+            std::swprintf(dst, cap, L"%ls",
+                kProcessPriorityNames[static_cast<std::size_t>(
+                    normalizedToProcessPriority(static_cast<float>(n)))]);
+            break;
         default: std::swprintf(dst, cap, L"%.1f %%", n * 100.0); break;
         }
         dst[cap - 1] = L'\0';
@@ -3163,7 +3236,7 @@ private:
         case 14: std::swprintf(dst, cap, L"%.0f", denormalize(n, 250.0, 1500.0)); break;
         case 15:
             std::swprintf(dst, cap, L"%ls",
-                kWorkerPriorityNames[static_cast<std::size_t>(normalizedToWorkerPriority(static_cast<float>(n)))]);
+                kProcessPriorityNames[static_cast<std::size_t>(normalizedToProcessPriority(static_cast<float>(n)))]);
             break;
         default: std::swprintf(dst, cap, L"%.1f", n * 100.0); break;
         }
@@ -3185,9 +3258,9 @@ private:
         case 12: std::snprintf(text, sizeof(text), "%d", resolutionBandCount(normalizedToResolution(static_cast<float>(n)))); break;
         case 14: std::snprintf(text, sizeof(text), "%.0f", denormalize(n, 250.0, 1500.0)); break;
         case 15: {
-            const int level = normalizedToWorkerPriority(static_cast<float>(n));
+            const int level = normalizedToProcessPriority(static_cast<float>(n));
             char name[32]{};
-            std::wcstombs(name, kWorkerPriorityNames[static_cast<std::size_t>(level)], sizeof(name));
+            std::wcstombs(name, kProcessPriorityNames[static_cast<std::size_t>(level)], sizeof(name));
             std::snprintf(text, sizeof(text), "%s", name);
             break;
         }
@@ -3303,13 +3376,13 @@ private:
             if (sliders_[i] != nullptr)
                 SendMessageW(sliders_[i], TBM_SETPOS, TRUE, static_cast<LPARAM>(std::lround(v * 1000.0f)));
         } else if (i == 15) {
-            const int level = normalizedToWorkerPriority(v);
-            v = workerPriorityToNormalized(level);
+            const int level = normalizedToProcessPriority(v);
+            v = processPriorityToNormalized(level);
             if (sliders_[i] != nullptr)
                 SendMessageW(sliders_[i], TBM_SETPOS, TRUE, static_cast<LPARAM>(std::lround(v * 1000.0f)));
         }
         parameters_[i].store(v, std::memory_order_release);
-        if (i == 15) applyWorkerPriority();
+        if (i == 15) applyProcessPriority();
         if (host_ != nullptr) host_(&effect_, 0, static_cast<int32_t>(i), 0, nullptr, v);
         if (valueLabels_[i] != nullptr) {
             wchar_t text[64]{}; formatValue(i, text, 64); SetWindowTextW(valueLabels_[i], text);
@@ -3348,11 +3421,11 @@ private:
             wchar_t* end = begin + std::wcslen(begin);
             while (end > begin && (end[-1] == L' ' || end[-1] == L'\t')) --end;
             *end = L'\0';
-            const int level = workerPriorityNameToLevel(begin);
+            const int level = processPriorityNameToLevel(begin);
             if (level >= 0) {
-                const float normalized = workerPriorityToNormalized(level);
+                const float normalized = processPriorityToNormalized(level);
                 parameters_[i].store(normalized, std::memory_order_release);
-                applyWorkerPriority();
+                applyProcessPriority();
                 notifyHostEditorChange(i, normalized);
                 if (sliders_[i] != nullptr)
                     SendMessageW(sliders_[i], TBM_SETPOS, TRUE,
@@ -3644,17 +3717,20 @@ private:
         v = clamp01f(v);
         if (i == 12) v = resolutionToNormalized(normalizedToResolution(v));
         else if (i == 15) {
-            const int level = normalizedToWorkerPriority(v);
-            v = workerPriorityToNormalized(level);
+            const int level = normalizedToProcessPriority(v);
+            v = processPriorityToNormalized(level);
         } else if (i == kAntiBoostParameterIndex) {
             v = v >= 0.5f && self->boostCorrection_.ready() ? 1.0f : 0.0f;
         } else if (i == kAvxParameterIndex) {
             v = v >= 0.5f && self->engine_.avxSupported() ? 1.0f : 0.0f;
         }
         const float previous = self->parameters_[i].load(std::memory_order_relaxed);
-        if (std::abs(previous - v) <= 1.0e-6f) return;
+        if (std::abs(previous - v) <= 1.0e-6f) {
+            if (i == 15) self->applyProcessPriority();
+            return;
+        }
         self->parameters_[i].store(v, std::memory_order_release);
-        if (i == 15) self->applyWorkerPriority();
+        if (i == 15) self->applyProcessPriority();
         self->requestEditorRefresh();
     }
     static float VST_FUNCTION_INTERFACE getParameter(vst_effect_t* e, uint32_t i) noexcept {
@@ -3745,7 +3821,14 @@ private:
     std::array<ChannelWorker, 2> workers_{};
     AntiBoostCorrectionService boostCorrection_{};
     bool parallelWorkerReady_ = false;
-    DWORD savedProcessPriorityClass_ = 0;
+    MuseEsPerceptualPlugin* priorityNext_ = nullptr;
+    DWORD requestedProcessPriorityClass_ = NORMAL_PRIORITY_CLASS;
+    uint64_t priorityWriteOrder_ = 0;
+    bool priorityRegistered_ = false;
+    inline static SRWLOCK priorityLock_ = SRWLOCK_INIT;
+    inline static MuseEsPerceptualPlugin* priorityInstances_ = nullptr;
+    inline static DWORD savedProcessPriorityClass_ = 0;
+    inline static uint64_t priorityWriteOrderCounter_ = 0;
     inline static vst_rect_t editorRect_{0, 0, kEditorHeight, kEditorWidth};
     int32_t blockSize_ = VST_DEFAULT_BLOCK_SIZE;
     std::atomic<double> preparedRate_{0.0};
