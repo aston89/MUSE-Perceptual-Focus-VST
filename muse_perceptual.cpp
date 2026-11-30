@@ -1,8 +1,11 @@
 /*
- * MUSE Perceptual Focus v1.4.3 (FTZ/DAZ, selectable AVX1, parallel workers, predictive anti-boost guard)
+ * MUSE Perceptual Focus v1.4.4 (FTZ/DAZ, selectable AVX1, parallel workers, predictive anti-boost guard)
  * Real-time, subtractive, preference-guided self-masking processor.
  * Build the baseline source normally. Compile this same file once more with
  * /DMUSE_AVX_KERNEL /arch:AVX to produce the optional AVX1 kernel object.
+ * For a Windows VST2 build without any embedded GUI code/imports, define
+ * MUSE_HEADLESS on the baseline VST2 compilation. The DSP and parameter IDs
+ * remain unchanged; the plug-in will not advertise an editor.
  */
 
 #if defined(MUSE_AVX_KERNEL)
@@ -2283,7 +2286,9 @@ int main() {
 #endif
 #include "vst.h"
 #include <windows.h>
+#if !defined(MUSE_HEADLESS)
 #include <commctrl.h>
+#endif
 #include <process.h>
 
 #if !defined(_WIN32)
@@ -2293,6 +2298,9 @@ int main() {
 namespace {
 using namespace muse_perceptual;
 HINSTANCE gModuleInstance = nullptr;
+#if !defined(MUSE_HEADLESS)
+std::atomic<uint64_t> gEditorGenerationCounter{1};
+#endif
 
 constexpr int32_t kVstEffectOpen = 0;
 constexpr int32_t kVstEffectClose = 1;
@@ -2329,10 +2337,14 @@ constexpr int32_t kVstHostEndEdit = 44;
 // retain MESA so saved host states stay compatible.
 constexpr int32_t kPluginUniqueId = static_cast<int32_t>(VST_FOURCC('M', 'E', 'S', 'A'));
 constexpr std::size_t kParameterCount = 18;
+#if !defined(MUSE_HEADLESS)
 constexpr std::size_t kVisibleSliderCount = 16;
+#endif
 constexpr std::size_t kAntiBoostParameterIndex = 16;
 constexpr std::size_t kAvxParameterIndex = 17;
+#if !defined(MUSE_HEADLESS)
 constexpr UINT kEditorRefreshMessage = WM_APP + 0x62;
+constexpr UINT kEditorCloseMessage = WM_APP + 0x63;
 constexpr int kEditorSliderIdBase = 5200;
 constexpr int kEditorPresetButtonId = 5400;
 constexpr int kEditorAntiBoostId = 5500;
@@ -2343,46 +2355,19 @@ constexpr int kEditorHeight = 480;
 constexpr int kEditorFirstRowY = 112;
 constexpr int kEditorRowHeight = 39;
 constexpr wchar_t kEditorClassName[] = L"muse_Perceptual_v134_Editor";
+#endif
 
-// Process priority levels: Idle, Below Normal, Normal, Above Normal, Highest
-constexpr int kProcessPriorityLevels = 5;
-constexpr int kDefaultProcessPriorityLevel = 2;
-constexpr std::array<const wchar_t*, kProcessPriorityLevels> kProcessPriorityNames = {
-    L"Idle", L"Below Normal", L"Normal", L"Above Normal", L"Highest"
-};
-constexpr std::array<DWORD, kProcessPriorityLevels> kProcessPriorityClasses = {
-    IDLE_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
-    ABOVE_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS
-};
-static_assert(kProcessPriorityClasses.size() == 5, "Exactly five non-realtime priority levels");
-static_assert(kProcessPriorityClasses[4] == HIGH_PRIORITY_CLASS,
-              "Highest must use the high process priority class");
-static_assert(kDefaultProcessPriorityLevel == 2, "Normal is the default process priority");
+// Parameter 15 is retained for preset/configuration compatibility. It is now
+// deliberately inert: a VST plug-in must never change the host process priority.
 
-inline int normalizedToProcessPriority(float v) noexcept {
-    v = clampf(v, 0.0f, 1.0f);
-    int level = static_cast<int>(std::lround(v * static_cast<float>(kProcessPriorityLevels - 1)));
-    return std::max(0, std::min(kProcessPriorityLevels - 1, level));
-}
-inline float processPriorityToNormalized(int level) noexcept {
-    level = std::max(0, std::min(kProcessPriorityLevels - 1, level));
-    return static_cast<float>(level) / static_cast<float>(kProcessPriorityLevels - 1);
-}
-inline int processPriorityNameToLevel(const wchar_t* name) noexcept {
-    if (name == nullptr) return -1;
-    for (int i = 0; i < kProcessPriorityLevels; ++i) {
-        if (_wcsicmp(name, kProcessPriorityNames[static_cast<std::size_t>(i)]) == 0)
-            return i;
-    }
-    return -1;
-}
-
+#if !defined(MUSE_HEADLESS)
 constexpr std::array<const wchar_t*, kParameterCount> kParameterNamesWide = {
     L"Focus Amount", L"Mask Sensitivity", L"Sigmoid Softness", L"Maximum Reduction",
     L"Energy Preference", L"Body", L"Vocal", L"Presence", L"Articulation", L"Air",
     L"Focus Width", L"Responsiveness", L"Band Resolution", L"Stereo Link", L"Detector Update",
-    L"Process Priority", L"Preemptive Anti-Boost", L"Use AVX1"
+    L"Legacy Priority (disabled)", L"Preemptive Anti-Boost", L"Use AVX1"
 };
+#endif
 constexpr std::array<const char*, kParameterCount> kParameterNames = {
     "Focus Amount", "Mask Sensitivity", "Sigmoid Softness", "Maximum Reduction",
     "Energy Preference", "Body", "Vocal", "Presence", "Articulation", "Air",
@@ -2422,7 +2407,11 @@ public:
         effect_.num_params = static_cast<int32_t>(kParameterCount);
         effect_.num_inputs = 2;
         effect_.num_outputs = 2;
+#if defined(MUSE_HEADLESS)
+        effect_.flags = VST_EFFECT_FLAG_SUPPORTS_FLOAT;
+#else
         effect_.flags = VST_EFFECT_FLAG_EDITOR | VST_EFFECT_FLAG_SUPPORTS_FLOAT;
+#endif
         effect_._unknown_00 = nullptr;
         effect_._unknown_01 = nullptr;
         effect_.delay = 0;
@@ -2449,13 +2438,13 @@ public:
                                             &takeBoostCorrection,
                                             &boostCorrection_);
         startParallelWorkers();
-        applyProcessPriority();
     }
     ~MuseEsPerceptualPlugin() noexcept {
+        // Quiesce every window procedure and child subclass before freeing this.
+        // The editor is destroyed on its owning thread (or marshalled there).
+        closeEditor();
         stopParallelWorkers();
         boostCorrection_.stop();
-        releaseProcessPriorityClass(this);
-        closeEditor();
     }
     vst_effect_t* effect() noexcept { return &effect_; }
 
@@ -3022,96 +3011,6 @@ private:
         (void)self->workers_[1].completedGeneration.load(std::memory_order_acquire);
     }
 
-    void applyProcessPriority() noexcept {
-        const int level = normalizedToProcessPriority(
-            parameters_[15].load(std::memory_order_acquire));
-        for (auto& worker : workers_) {
-            if (worker.thread != nullptr &&
-                !SetThreadPriority(worker.thread, THREAD_PRIORITY_NORMAL))
-                OutputDebugStringW(L"MUSE: setting an audio worker to normal priority failed.\n");
-            for (auto& decision : worker.decisionWorkers) {
-                if (decision.thread != nullptr &&
-                    !SetThreadPriority(decision.thread, THREAD_PRIORITY_NORMAL))
-                    OutputDebugStringW(L"MUSE: setting a decision worker to normal priority failed.\n");
-            }
-        }
-        boostCorrection_.setPriority(THREAD_PRIORITY_NORMAL);
-        requestProcessPriorityClass(this, kProcessPriorityClasses[static_cast<std::size_t>(level)]);
-    }
-
-    static MuseEsPerceptualPlugin* latestPriorityRequest() noexcept {
-        MuseEsPerceptualPlugin* latest = nullptr;
-        for (auto* instance = priorityInstances_; instance != nullptr;
-             instance = instance->priorityNext_) {
-            if (latest == nullptr || instance->priorityWriteOrder_ > latest->priorityWriteOrder_)
-                latest = instance;
-        }
-        return latest;
-    }
-
-    // Priority is process-wide; the most recently changed active VST instance wins.
-    static void requestProcessPriorityClass(
-        MuseEsPerceptualPlugin* instance, DWORD requestedClass) noexcept {
-        if (instance == nullptr) return;
-        AcquireSRWLockExclusive(&priorityLock_);
-        const bool firstInstance = priorityInstances_ == nullptr;
-        if (!instance->priorityRegistered_) {
-            if (firstInstance && savedProcessPriorityClass_ == 0) {
-                savedProcessPriorityClass_ = GetPriorityClass(GetCurrentProcess());
-                if (savedProcessPriorityClass_ == 0) {
-                    OutputDebugStringW(
-                        L"MUSE: could not read the host process priority; process priority unchanged.\n");
-                    ReleaseSRWLockExclusive(&priorityLock_);
-                    return;
-                }
-            }
-            instance->priorityNext_ = priorityInstances_;
-            priorityInstances_ = instance;
-            instance->priorityRegistered_ = true;
-            instance->priorityWriteOrder_ =
-                firstInstance ? ++priorityWriteOrderCounter_ : 0;
-        } else {
-            instance->priorityWriteOrder_ = ++priorityWriteOrderCounter_;
-        }
-        instance->requestedProcessPriorityClass_ = requestedClass;
-
-        MuseEsPerceptualPlugin* latest = latestPriorityRequest();
-        if (latest != nullptr &&
-            !SetPriorityClass(GetCurrentProcess(), latest->requestedProcessPriorityClass_))
-            OutputDebugStringW(L"MUSE: applying the requested host process priority failed.\n");
-        ReleaseSRWLockExclusive(&priorityLock_);
-    }
-
-    static void releaseProcessPriorityClass(MuseEsPerceptualPlugin* instance) noexcept {
-        if (instance == nullptr) return;
-        AcquireSRWLockExclusive(&priorityLock_);
-        if (!instance->priorityRegistered_) {
-            ReleaseSRWLockExclusive(&priorityLock_);
-            return;
-        }
-        MuseEsPerceptualPlugin** link = &priorityInstances_;
-        while (*link != nullptr && *link != instance)
-            link = &(*link)->priorityNext_;
-        if (*link == instance) *link = instance->priorityNext_;
-        instance->priorityNext_ = nullptr;
-        instance->priorityRegistered_ = false;
-        instance->priorityWriteOrder_ = 0;
-
-        if (priorityInstances_ == nullptr) {
-            if (savedProcessPriorityClass_ != 0 &&
-                SetPriorityClass(GetCurrentProcess(), savedProcessPriorityClass_))
-                savedProcessPriorityClass_ = 0;
-            else if (savedProcessPriorityClass_ != 0)
-                OutputDebugStringW(L"MUSE: restoring the host process priority failed.\n");
-        } else {
-            MuseEsPerceptualPlugin* latest = latestPriorityRequest();
-            if (latest != nullptr &&
-                !SetPriorityClass(GetCurrentProcess(), latest->requestedProcessPriorityClass_))
-                OutputDebugStringW(L"MUSE: restoring the remaining process priority request failed.\n");
-        }
-        ReleaseSRWLockExclusive(&priorityLock_);
-    }
-
     void setDefaults() noexcept {
         parameters_[0].store(normalizeLinear(42.0, 0.0, 100.0));
         parameters_[1].store(normalizeLinear(58.0, 0.0, 100.0));
@@ -3128,7 +3027,7 @@ private:
         parameters_[12].store(0.25f); // 64 bands default (five discrete resolutions)
         parameters_[13].store(0.0f); // independent L/R by default
         parameters_[14].store(normalizeLinear(1000.0, 250.0, 1500.0)); // 1 kHz default detector cadence
-        parameters_[15].store(processPriorityToNormalized(kDefaultProcessPriorityLevel));
+        parameters_[15].store(0.5f); // Reserved legacy value; no scheduling side effect.
         parameters_[kAntiBoostParameterIndex].store(0.0f);
         parameters_[kAvxParameterIndex].store(engine_.avxSupported() ? 1.0f : 0.0f);
     }
@@ -3153,13 +3052,174 @@ private:
             parameters_[kAntiBoostParameterIndex].load(std::memory_order_acquire) >= 0.5f;
         return p;
     }
+    void formatParameter(int32_t i, void* dst) const noexcept {
+        if (dst == nullptr || i < 0 || static_cast<std::size_t>(i) >= kParameterCount) return;
+        char text[VST_BUFFER_SIZE_PARAM_VALUE]{};
+        const double n = clamp(static_cast<double>(parameters_[static_cast<std::size_t>(i)].load(std::memory_order_acquire)), 0.0, 1.0);
+        if (i == 15) {
+            std::snprintf(text, sizeof(text), "%s", "Disabled");
+            copyVstString(dst, VST_BUFFER_SIZE_PARAM_VALUE, text);
+            return;
+        }
+        if (i == static_cast<int32_t>(kAntiBoostParameterIndex) ||
+            i == static_cast<int32_t>(kAvxParameterIndex)) {
+            std::snprintf(text, sizeof(text), "%s", n >= 0.5 ? "On" : "Off");
+            copyVstString(dst, VST_BUFFER_SIZE_PARAM_VALUE, text);
+            return;
+        }
+        switch (i) {
+        case 3: std::snprintf(text, sizeof(text), "%.1f", n * 9.0); break;
+        case 10: std::snprintf(text, sizeof(text), "%.2f", denormalize(n, 0.35, 4.0)); break;
+        case 12: std::snprintf(text, sizeof(text), "%d", resolutionBandCount(normalizedToResolution(static_cast<float>(n)))); break;
+        case 14: std::snprintf(text, sizeof(text), "%.0f", denormalize(n, 250.0, 1500.0)); break;
+        default: std::snprintf(text, sizeof(text), "%.1f", n * 100.0); break;
+        }
+        copyVstString(dst, VST_BUFFER_SIZE_PARAM_VALUE, text);
+    }
+
+    bool openEditor(HWND parent) noexcept {
+#if defined(MUSE_HEADLESS)
+        (void)parent;
+        return false;
+#else
+        AcquireSRWLockExclusive(&editorLifecycleLock_);
+        if (editorClosing_.load(std::memory_order_acquire) ||
+            parent == nullptr || !IsWindow(parent)) {
+            ReleaseSRWLockExclusive(&editorLifecycleLock_);
+            return false;
+        }
+        DWORD parentProcess = 0;
+        const DWORD parentThread = GetWindowThreadProcessId(parent, &parentProcess);
+        // A child editor must be created by the same thread that owns its parent.
+        if (parentProcess != GetCurrentProcessId() || parentThread != GetCurrentThreadId()) {
+            ReleaseSRWLockExclusive(&editorLifecycleLock_);
+            OutputDebugStringW(L"MUSE: refusing cross-thread VST editor parenting.\n");
+            return false;
+        }
+        HWND old = editorWindow_.load(std::memory_order_acquire);
+        if (old != nullptr) {
+            DWORD oldProcess = 0;
+            const DWORD oldThread = GetWindowThreadProcessId(old, &oldProcess);
+            if (oldThread != 0 && oldProcess == GetCurrentProcessId() &&
+                oldThread == editorThreadId_.load(std::memory_order_acquire)) {
+                ReleaseSRWLockExclusive(&editorLifecycleLock_);
+                return true;
+            }
+            // The host may have destroyed the parent behind our back.
+            editorWindow_.store(nullptr, std::memory_order_release);
+            editorThreadId_.store(0, std::memory_order_release);
+        }
+        if (!registerEditorClass()) {
+            ReleaseSRWLockExclusive(&editorLifecycleLock_);
+            return false;
+        }
+        const uint64_t generation = gEditorGenerationCounter.fetch_add(1, std::memory_order_relaxed);
+        editorGeneration_.store(generation, std::memory_order_release);
+        editorRefreshPending_.store(false, std::memory_order_release);
+        HWND w = CreateWindowExW(0, kEditorClassName, L"MUSE Perceptual Focus v1.4.4 (GUI hardened)",
+            WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+            0, 0, kEditorWidth, kEditorHeight, parent, nullptr, gModuleInstance, this);
+        const bool created = w != nullptr && editorWindow_.load(std::memory_order_acquire) == w;
+        if (created) {
+            ShowWindow(w, SW_SHOW);
+            InvalidateRect(w, nullptr, FALSE);
+        } else {
+            editorWindow_.store(nullptr, std::memory_order_release);
+            editorThreadId_.store(0, std::memory_order_release);
+        }
+        ReleaseSRWLockExclusive(&editorLifecycleLock_);
+        return created;
+#endif
+    }
+    bool closeEditor() noexcept {
+#if defined(MUSE_HEADLESS)
+        return true;
+#else
+        HWND w = nullptr;
+        DWORD ownerThread = 0;
+        uint64_t generation = 0;
+        AcquireSRWLockExclusive(&editorLifecycleLock_);
+        if (editorClosing_.exchange(true, std::memory_order_acq_rel)) {
+            ReleaseSRWLockExclusive(&editorLifecycleLock_);
+            return false; // Another close is already in flight; never free this object here.
+        }
+        w = editorWindow_.load(std::memory_order_acquire);
+        if (w == nullptr) {
+            editorThreadId_.store(0, std::memory_order_release);
+            editorRefreshPending_.store(false, std::memory_order_release);
+            editorClosing_.store(false, std::memory_order_release);
+            ReleaseSRWLockExclusive(&editorLifecycleLock_);
+            return true;
+        }
+
+        DWORD processId = 0;
+        ownerThread = editorThreadId_.load(std::memory_order_acquire);
+        const DWORD actualThread = GetWindowThreadProcessId(w, &processId);
+        if (actualThread == 0 || processId != GetCurrentProcessId() ||
+            (ownerThread != 0 && actualThread != ownerThread)) {
+            // The original HWND is already gone (possibly recycled by Windows).
+            editorWindow_.store(nullptr, std::memory_order_release);
+            editorThreadId_.store(0, std::memory_order_release);
+            editorRefreshPending_.store(false, std::memory_order_release);
+            editorClosing_.store(false, std::memory_order_release);
+            ReleaseSRWLockExclusive(&editorLifecycleLock_);
+            return true;
+        }
+        if (ownerThread == 0) {
+            ownerThread = actualThread;
+            editorThreadId_.store(ownerThread, std::memory_order_release);
+        }
+        generation = editorGeneration_.load(std::memory_order_acquire);
+        // Do not hold editorLifecycleLock_ across a cross-thread send. A host
+        // callback can re-enter this object from the window thread; the closing
+        // flag serializes open/close while leaving the UI thread free to return.
+        ReleaseSRWLockExclusive(&editorLifecycleLock_);
+
+        if (GetCurrentThreadId() == ownerThread) {
+            (void)DestroyWindow(w);
+        } else {
+            SendMessageW(w, kEditorCloseMessage, static_cast<WPARAM>(generation), 0);
+        }
+        const bool closed = editorWindow_.load(std::memory_order_acquire) == nullptr;
+
+        AcquireSRWLockExclusive(&editorLifecycleLock_);
+        editorClosing_.store(false, std::memory_order_release);
+        ReleaseSRWLockExclusive(&editorLifecycleLock_);
+        return closed;
+#endif
+    }
+    void requestEditorRefresh() noexcept {
+#if !defined(MUSE_HEADLESS)
+        if (!TryAcquireSRWLockShared(&editorLifecycleLock_)) return;
+        if (editorClosing_.load(std::memory_order_acquire)) {
+            ReleaseSRWLockShared(&editorLifecycleLock_);
+            return;
+        }
+        HWND w = editorWindow_.load(std::memory_order_acquire);
+        const uint64_t generation = editorGeneration_.load(std::memory_order_acquire);
+        if (w != nullptr) {
+            // Tag the queued message: a recycled HWND or a later editor instance
+            // must never consume a stale refresh intended for its predecessor.
+            bool expected = false;
+            if (editorRefreshPending_.compare_exchange_strong(expected, true,
+                    std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                if (!PostMessageW(w, kEditorRefreshMessage,
+                                  static_cast<WPARAM>(generation), 0))
+                    editorRefreshPending_.store(false, std::memory_order_release);
+            }
+        }
+        ReleaseSRWLockShared(&editorLifecycleLock_);
+#endif
+    }
+
+#if !defined(MUSE_HEADLESS)
     static int editorRowY(std::size_t i) noexcept {
         return kEditorFirstRowY + static_cast<int>(i % kParametersPerColumn) * kEditorRowHeight;
     }
     static bool registerEditorClass() noexcept {
         INITCOMMONCONTROLSEX icc{}; icc.dwSize = sizeof(icc); icc.dwICC = ICC_BAR_CLASSES;
         if (!InitCommonControlsEx(&icc)) return false;
-        WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc); wc.style = CS_HREDRAW | CS_VREDRAW;
+        WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc); wc.style = 0;
         wc.lpfnWndProc = &editorProc; wc.hInstance = gModuleInstance;
         wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
         wc.hbrBackground = reinterpret_cast<HBRUSH>(static_cast<INT_PTR>(COLOR_WINDOW + 1));
@@ -3167,38 +3227,13 @@ private:
         if (RegisterClassExW(&wc) != 0) return true;
         return GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
     }
-    bool openEditor(HWND parent) noexcept {
-        if (parent == nullptr || !IsWindow(parent)) return false;
-        HWND old = editorWindow_.load(std::memory_order_acquire);
-        if (old != nullptr && IsWindow(old)) return true;
-        if (!registerEditorClass()) return false;
-        HWND w = CreateWindowExW(0, kEditorClassName, L"MUSE Perceptual Focus v1.3.4",
-            WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
-            0, 0, kEditorWidth, kEditorHeight, parent, nullptr, gModuleInstance, this);
-        if (w == nullptr) return false;
-        editorWindow_.store(w, std::memory_order_release);
-        ShowWindow(w, SW_SHOW); UpdateWindow(w); return true;
-    }
-    void closeEditor() noexcept {
-        HWND w = editorWindow_.exchange(nullptr, std::memory_order_acq_rel);
-        if (w != nullptr && IsWindow(w)) DestroyWindow(w);
-        sliders_.fill(nullptr); valueLabels_.fill(nullptr);
-        antiBoostCheck_ = nullptr;
-        avxCheck_ = nullptr;
-        editorRefreshPending_.store(false, std::memory_order_release);
-    }
-    void requestEditorRefresh() noexcept {
-        HWND w = editorWindow_.load(std::memory_order_acquire);
-        if (w == nullptr) return;
-        // Coalesce host parameter notifications: at most one refresh is queued.
-        bool expected = false;
-        if (!editorRefreshPending_.compare_exchange_strong(expected, true,
-                std::memory_order_acq_rel, std::memory_order_relaxed)) return;
-        if (!PostMessageW(w, kEditorRefreshMessage, 0, 0))
-            editorRefreshPending_.store(false, std::memory_order_release);
-    }
     void formatValue(std::size_t i, wchar_t* dst, std::size_t cap) const noexcept {
         if (dst == nullptr || cap == 0 || i >= kParameterCount) return;
+        if (i == 15) {
+            std::swprintf(dst, cap, L"Disabled");
+            dst[cap - 1] = L'\0';
+            return;
+        }
         if (i == kAntiBoostParameterIndex || i == kAvxParameterIndex) {
             std::swprintf(dst, cap, L"%ls",
                 parameters_[i].load(std::memory_order_acquire) >= 0.5f ? L"On" : L"Off");
@@ -3211,17 +3246,17 @@ private:
         case 10: std::swprintf(dst, cap, L"%.2f Bark", denormalize(n, 0.35, 4.0)); break;
         case 12: std::swprintf(dst, cap, L"%d bands", resolutionBandCount(normalizedToResolution(static_cast<float>(n)))); break;
         case 14: std::swprintf(dst, cap, L"%.0f Hz", denormalize(n, 250.0, 1500.0)); break;
-        case 15:
-            std::swprintf(dst, cap, L"%ls",
-                kProcessPriorityNames[static_cast<std::size_t>(
-                    normalizedToProcessPriority(static_cast<float>(n)))]);
-            break;
         default: std::swprintf(dst, cap, L"%.1f %%", n * 100.0); break;
         }
         dst[cap - 1] = L'\0';
     }
     void formatInputValue(std::size_t i, wchar_t* dst, std::size_t cap) const noexcept {
         if (dst == nullptr || cap == 0 || i >= kParameterCount) return;
+        if (i == 15) {
+            std::swprintf(dst, cap, L"Disabled");
+            dst[cap - 1] = L'\0';
+            return;
+        }
         if (i == kAntiBoostParameterIndex || i == kAvxParameterIndex) {
             std::swprintf(dst, cap, L"%ls",
                 parameters_[i].load(std::memory_order_acquire) >= 0.5f ? L"1" : L"0");
@@ -3234,54 +3269,24 @@ private:
         case 10: std::swprintf(dst, cap, L"%.2f", denormalize(n, 0.35, 4.0)); break;
         case 12: std::swprintf(dst, cap, L"%d", resolutionBandCount(normalizedToResolution(static_cast<float>(n)))); break;
         case 14: std::swprintf(dst, cap, L"%.0f", denormalize(n, 250.0, 1500.0)); break;
-        case 15:
-            std::swprintf(dst, cap, L"%ls",
-                kProcessPriorityNames[static_cast<std::size_t>(normalizedToProcessPriority(static_cast<float>(n)))]);
-            break;
         default: std::swprintf(dst, cap, L"%.1f", n * 100.0); break;
         }
         dst[cap - 1] = L'\0';
     }
-    void formatParameter(int32_t i, void* dst) const noexcept {
-        if (dst == nullptr || i < 0 || static_cast<std::size_t>(i) >= kParameterCount) return;
-        char text[VST_BUFFER_SIZE_PARAM_VALUE]{};
-        const double n = clamp(static_cast<double>(parameters_[static_cast<std::size_t>(i)].load(std::memory_order_acquire)), 0.0, 1.0);
-        if (i == static_cast<int32_t>(kAntiBoostParameterIndex) ||
-            i == static_cast<int32_t>(kAvxParameterIndex)) {
-            std::snprintf(text, sizeof(text), "%s", n >= 0.5 ? "On" : "Off");
-            copyVstString(dst, VST_BUFFER_SIZE_PARAM_VALUE, text);
-            return;
-        }
-        switch (i) {
-        case 3: std::snprintf(text, sizeof(text), "%.1f", n * 9.0); break;
-        case 10: std::snprintf(text, sizeof(text), "%.2f", denormalize(n, 0.35, 4.0)); break;
-        case 12: std::snprintf(text, sizeof(text), "%d", resolutionBandCount(normalizedToResolution(static_cast<float>(n)))); break;
-        case 14: std::snprintf(text, sizeof(text), "%.0f", denormalize(n, 250.0, 1500.0)); break;
-        case 15: {
-            const int level = normalizedToProcessPriority(static_cast<float>(n));
-            char name[32]{};
-            std::wcstombs(name, kProcessPriorityNames[static_cast<std::size_t>(level)], sizeof(name));
-            std::snprintf(text, sizeof(text), "%s", name);
-            break;
-        }
-        default: std::snprintf(text, sizeof(text), "%.1f", n * 100.0); break;
-        }
-        copyVstString(dst, VST_BUFFER_SIZE_PARAM_VALUE, text);
-    }
     bool createControls(HWND w) noexcept {
         const DWORD style = WS_CHILD | WS_VISIBLE;
-        CreateWindowExW(0, L"STATIC", L"32 / 64 / 128 / 256 / 512 ERB regions | independent L/R | detector 250-1500 Hz",
-            style, 18, 10, 900, 22, w, nullptr, gModuleInstance, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Presets...", style | WS_TABSTOP | BS_PUSHBUTTON,
+        if (CreateWindowExW(0, L"STATIC", L"32 / 64 / 128 / 256 / 512 ERB regions | independent L/R | detector 250-1500 Hz",
+            style, 18, 10, 900, 22, w, nullptr, gModuleInstance, nullptr) == nullptr) return false;
+        if (CreateWindowExW(0, L"BUTTON", L"Presets...", style | WS_TABSTOP | BS_PUSHBUTTON,
             946, 7, 150, 28, w,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(kEditorPresetButtonId)),
-            gModuleInstance, nullptr);
-        CreateWindowExW(0, L"STATIC", L"Click a value to type; Enter applies, Esc cancels.",
-            style, 18, 33, 500, 18, w, nullptr, gModuleInstance, nullptr);
-        CreateWindowExW(0, L"STATIC", L"MASKING / CUT CONTROL",
-            style, 18, 58, 500, 20, w, nullptr, gModuleInstance, nullptr);
-        CreateWindowExW(0, L"STATIC", L"PREFERRED REGIONS / RESOLUTION / STEREO",
-            style, 568, 58, 500, 20, w, nullptr, gModuleInstance, nullptr);
+            gModuleInstance, nullptr) == nullptr) return false;
+        if (CreateWindowExW(0, L"STATIC", L"Click a value to type; Enter applies, Esc cancels.",
+            style, 18, 33, 500, 18, w, nullptr, gModuleInstance, nullptr) == nullptr) return false;
+        if (CreateWindowExW(0, L"STATIC", L"MASKING / CUT CONTROL",
+            style, 18, 58, 500, 20, w, nullptr, gModuleInstance, nullptr) == nullptr) return false;
+        if (CreateWindowExW(0, L"STATIC", L"PREFERRED REGIONS / RESOLUTION / STEREO",
+            style, 568, 58, 500, 20, w, nullptr, gModuleInstance, nullptr) == nullptr) return false;
         avxCheck_ = CreateWindowExW(0, L"BUTTON",
             L"Use AVX1 kernel (diagnostic compatibility option)",
             style | WS_TABSTOP | BS_AUTOCHECKBOX,
@@ -3305,8 +3310,8 @@ private:
             const bool right = i >= kParametersPerColumn;
             const int x = right ? 568 : 18;
             const int y = editorRowY(i);
-            CreateWindowExW(0, L"STATIC", kParameterNamesWide[i], style,
-                x, y + 5, 142, 22, w, nullptr, gModuleInstance, nullptr);
+            if (CreateWindowExW(0, L"STATIC", kParameterNamesWide[i], style,
+                x, y + 5, 142, 22, w, nullptr, gModuleInstance, nullptr) == nullptr) return false;
             HWND slider = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
                 x + 146, y, 300, 32, w,
@@ -3318,8 +3323,9 @@ private:
             SendMessageW(slider, TBM_SETPAGESIZE, 0, 10);
             if (i == 12) SendMessageW(slider, TBM_SETTICFREQ, 500, 0);
             if (i == 15) {
-                SendMessageW(slider, TBM_SETRANGEMAX, TRUE, 1000);
-                SendMessageW(slider, TBM_SETTICFREQ, 200, 0);
+                // Preserve the serialized VST parameter index, but never let a
+                // plug-in GUI alter the priority class of Equalizer APO.
+                EnableWindow(slider, FALSE);
             }
             HWND value = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", style | WS_TABSTOP | ES_RIGHT | ES_AUTOHSCROLL,
                 x + 452, y + 3, 96, 25, w,
@@ -3327,9 +3333,12 @@ private:
                 gModuleInstance, nullptr);
             if (value == nullptr) return false;
             valueLabels_[i] = value;
-            if (!SetWindowSubclass(value, &valueEditProc, static_cast<UINT_PTR>(i + 1),
-                    reinterpret_cast<DWORD_PTR>(this)))
+            if (i == 15) {
+                EnableWindow(value, FALSE);
+            } else if (!SetWindowSubclass(value, &valueEditProc, static_cast<UINT_PTR>(i + 1),
+                    reinterpret_cast<DWORD_PTR>(this))) {
                 return false;
+            }
         }
         syncControls(); return true;
     }
@@ -3363,8 +3372,8 @@ private:
                 SendMessageW(avxCheck_, BM_SETCHECK, checked, 0);
         }
     }
-    void setFromEditor(std::size_t i, int position) noexcept {
-        if (i >= kParameterCount) return;
+    void setFromEditor(std::size_t i, int position, bool commitToHost) noexcept {
+        if (i >= kParameterCount || i == 15) return;
         float v = static_cast<float>(std::clamp(position, 0, 1000)) / 1000.0f;
         if (i == kAntiBoostParameterIndex)
             v = position >= 500 && boostCorrection_.ready() ? 1.0f : 0.0f;
@@ -3374,16 +3383,11 @@ private:
             const int mode = normalizedToResolution(v);
             v = resolutionToNormalized(mode);
             if (sliders_[i] != nullptr)
-                SendMessageW(sliders_[i], TBM_SETPOS, TRUE, static_cast<LPARAM>(std::lround(v * 1000.0f)));
-        } else if (i == 15) {
-            const int level = normalizedToProcessPriority(v);
-            v = processPriorityToNormalized(level);
-            if (sliders_[i] != nullptr)
-                SendMessageW(sliders_[i], TBM_SETPOS, TRUE, static_cast<LPARAM>(std::lround(v * 1000.0f)));
+                SendMessageW(sliders_[i], TBM_SETPOS, TRUE,
+                    static_cast<LPARAM>(std::lround(v * 1000.0f)));
         }
         parameters_[i].store(v, std::memory_order_release);
-        if (i == 15) applyProcessPriority();
-        if (host_ != nullptr) host_(&effect_, 0, static_cast<int32_t>(i), 0, nullptr, v);
+        if (commitToHost) notifyHostEditorChange(i, v);
         if (valueLabels_[i] != nullptr) {
             wchar_t text[64]{}; formatValue(i, text, 64); SetWindowTextW(valueLabels_[i], text);
         }
@@ -3416,23 +3420,6 @@ private:
         wchar_t buffer[64]{};
         GetWindowTextW(valueLabels_[i], buffer, 64);
         if (i == 15) {
-            wchar_t* begin = buffer;
-            while (*begin == L' ' || *begin == L'\t') ++begin;
-            wchar_t* end = begin + std::wcslen(begin);
-            while (end > begin && (end[-1] == L' ' || end[-1] == L'\t')) --end;
-            *end = L'\0';
-            const int level = processPriorityNameToLevel(begin);
-            if (level >= 0) {
-                const float normalized = processPriorityToNormalized(level);
-                parameters_[i].store(normalized, std::memory_order_release);
-                applyProcessPriority();
-                notifyHostEditorChange(i, normalized);
-                if (sliders_[i] != nullptr)
-                    SendMessageW(sliders_[i], TBM_SETPOS, TRUE,
-                        static_cast<LPARAM>(std::lround(normalized * 1000.0f)));
-                syncControls();
-                return;
-            }
             syncControls();
             return;
         }
@@ -3520,8 +3507,10 @@ private:
             else if (i == 12) n = resolutionToNormalized(static_cast<int>(values[i]));
             else if (i == 14) n = normalizeLinear(values[i], 250.0, 1500.0);
             else n = static_cast<float>(values[i]);
+            const float previous = parameters_[i].load(std::memory_order_acquire);
             parameters_[i].store(n, std::memory_order_release);
-            if (host_ != nullptr) host_(&effect_, 0, static_cast<int32_t>(i), 0, nullptr, n);
+            if (host_ != nullptr && std::abs(previous - n) > 1.0e-6f)
+                host_(&effect_, kVstHostAutomate, static_cast<int32_t>(i), 0, nullptr, n);
         }
         syncControls();
     }
@@ -3548,36 +3537,81 @@ private:
     }
 
     void layoutControls(HWND w) noexcept {
-        RECT r{}; if (!GetClientRect(w, &r)) return;
+        RECT r{};
+        if (!GetClientRect(w, &r)) return;
         const int colWidth = (r.right - r.left) / 2;
+        HDWP batch = BeginDeferWindowPos(static_cast<int>(kVisibleSliderCount * 2));
+        bool batchValid = batch != nullptr;
         for (std::size_t i = 0; i < kVisibleSliderCount; ++i) {
             const int x = (i >= kParametersPerColumn) ? colWidth + 18 : 18;
             const int y = editorRowY(i);
-            if (sliders_[i] != nullptr)
-                MoveWindow(sliders_[i], x + 146, y, std::max(160, colWidth - 250), 32, TRUE);
-            if (valueLabels_[i] != nullptr)
-                MoveWindow(valueLabels_[i], x + colWidth - 112, y + 5, 96, 22, TRUE);
+            const int flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW;
+            if (batchValid && sliders_[i] != nullptr) {
+                batch = DeferWindowPos(batch, sliders_[i], nullptr,
+                    x + 146, y, std::max(160, colWidth - 250), 32, flags);
+                batchValid = batch != nullptr;
+            }
+            if (batchValid && valueLabels_[i] != nullptr) {
+                batch = DeferWindowPos(batch, valueLabels_[i], nullptr,
+                    x + colWidth - 112, y + 5, 96, 22, flags);
+                batchValid = batch != nullptr;
+            }
         }
+        if (batchValid) {
+            if (!EndDeferWindowPos(batch)) batchValid = false;
+        }
+        if (!batchValid) {
+            for (std::size_t i = 0; i < kVisibleSliderCount; ++i) {
+                const int x = (i >= kParametersPerColumn) ? colWidth + 18 : 18;
+                const int y = editorRowY(i);
+                const UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW;
+                if (sliders_[i] != nullptr)
+                    SetWindowPos(sliders_[i], nullptr, x + 146, y,
+                        std::max(160, colWidth - 250), 32, flags);
+                if (valueLabels_[i] != nullptr)
+                    SetWindowPos(valueLabels_[i], nullptr, x + colWidth - 112, y + 5,
+                        96, 22, flags);
+            }
+        }
+        RedrawWindow(w, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE);
     }
     static LRESULT CALLBACK editorProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) noexcept {
         MuseEsPerceptualPlugin* self = reinterpret_cast<MuseEsPerceptualPlugin*>(GetWindowLongPtrW(w, GWLP_USERDATA));
         if (msg == WM_NCCREATE) {
             const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lp);
             self = static_cast<MuseEsPerceptualPlugin*>(cs->lpCreateParams);
-            SetWindowLongPtrW(w, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
-            if (self != nullptr) self->editorWindow_.store(w, std::memory_order_release);
+            if (self == nullptr) return FALSE;
+            SetLastError(ERROR_SUCCESS);
+            const LONG_PTR previous = SetWindowLongPtrW(
+                w, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+            if (previous == 0 && GetLastError() != ERROR_SUCCESS) return FALSE;
+            self->editorThreadId_.store(GetCurrentThreadId(), std::memory_order_release);
+            self->editorWindow_.store(w, std::memory_order_release);
         }
         if (self == nullptr) return DefWindowProcW(w, msg, wp, lp);
         switch (msg) {
+        case kEditorCloseMessage:
+            if (static_cast<uint64_t>(wp) ==
+                self->editorGeneration_.load(std::memory_order_acquire) &&
+                GetCurrentThreadId() == self->editorThreadId_.load(std::memory_order_acquire)) {
+                DestroyWindow(w);
+            }
+            return 0;
+        case WM_CLOSE:
+            DestroyWindow(w);
+            return 0;
         case WM_CREATE: return self->createControls(w) ? 0 : -1;
         case WM_SIZE: self->layoutControls(w); return 0;
         case WM_HSCROLL: {
             HWND slider = reinterpret_cast<HWND>(lp);
             if (slider != nullptr) {
                 const int index = GetDlgCtrlID(slider) - kEditorSliderIdBase;
-                if (index >= 0 && static_cast<std::size_t>(index) < kParameterCount)
+                if (index >= 0 && static_cast<std::size_t>(index) < kParameterCount) {
+                    const int code = HIWORD(wp);
+                    const bool commit = code == TB_ENDTRACK;
                     self->setFromEditor(static_cast<std::size_t>(index),
-                        static_cast<int>(SendMessageW(slider, TBM_GETPOS, 0, 0)));
+                        static_cast<int>(SendMessageW(slider, TBM_GETPOS, 0, 0)), commit);
+                }
             }
             return 0;
         }
@@ -3590,13 +3624,13 @@ private:
             if (id == kEditorAntiBoostId && notification == BN_CLICKED) {
                 const bool enabled = SendMessageW(
                     self->antiBoostCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
-                self->setFromEditor(kAntiBoostParameterIndex, enabled ? 1000 : 0);
+                self->setFromEditor(kAntiBoostParameterIndex, enabled ? 1000 : 0, true);
                 return 0;
             }
             if (id == kEditorAvxId && notification == BN_CLICKED) {
                 const bool enabled = SendMessageW(
                     self->avxCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
-                self->setFromEditor(kAvxParameterIndex, enabled ? 1000 : 0);
+                self->setFromEditor(kAvxParameterIndex, enabled ? 1000 : 0, true);
                 return 0;
             }
             if (notification == EN_SETFOCUS && id >= kEditorSliderIdBase + 100 &&
@@ -3615,18 +3649,26 @@ private:
             }
             break;
         }
-        case kEditorRefreshMessage:
+        case kEditorRefreshMessage: {
+            const bool currentGeneration = static_cast<uint64_t>(wp) ==
+                self->editorGeneration_.load(std::memory_order_acquire);
             self->editorRefreshPending_.store(false, std::memory_order_release);
-            self->syncControls();
+            if (currentGeneration) self->syncControls();
             return 0;
-        case WM_NCDESTROY:
-            self->editorWindow_.store(nullptr, std::memory_order_release);
+        }
+        case WM_NCDESTROY: {
+            HWND expectedWindow = w;
+            if (self->editorWindow_.compare_exchange_strong(
+                    expectedWindow, nullptr, std::memory_order_acq_rel))
+                self->editorThreadId_.store(0, std::memory_order_release);
             self->editorRefreshPending_.store(false, std::memory_order_release);
-            self->sliders_.fill(nullptr); self->valueLabels_.fill(nullptr);
+            self->sliders_.fill(nullptr);
+            self->valueLabels_.fill(nullptr);
             self->antiBoostCheck_ = nullptr;
             self->avxCheck_ = nullptr;
             SetWindowLongPtrW(w, GWLP_USERDATA, 0);
             return DefWindowProcW(w, msg, wp, lp);
+        }
         default: return DefWindowProcW(w, msg, wp, lp);
         }
     }
@@ -3651,12 +3693,20 @@ private:
         return DefSubclassProc(edit, msg, wp, lp);
     }
 
+#endif // !MUSE_HEADLESS -- embedded editor implementation
+
     static intptr_t VST_FUNCTION_INTERFACE dispatch(vst_effect_t* e, int32_t opcode,
         int32_t index, intptr_t value, void* pointer, float opt) noexcept {
         auto* self = fromEffect(e); if (self == nullptr) return 0;
         switch (opcode) {
         case kVstEffectOpen: return 1;
-        case kVstEffectClose: delete self; return 1;
+        case kVstEffectClose:
+            if (!self->closeEditor()) {
+                OutputDebugStringW(L"MUSE: effClose deferred; editor thread did not complete teardown.\n");
+                return 0;
+            }
+            delete self;
+            return 1;
         case kVstEffectSetProgram: return value == 0 ? 1 : 0;
         case kVstEffectGetProgram: return 0;
         case kVstEffectSetProgramName:
@@ -3691,10 +3741,18 @@ private:
             }
             self->mainsActive_.store(true, std::memory_order_release);
             return 1;
+#if defined(MUSE_HEADLESS)
+        case kVstEffectEditGetRect: return 0;
+        case kVstEffectEditOpen: return 0;
+        case kVstEffectEditClose: return 0;
+#else
         case kVstEffectEditGetRect:
-            if (pointer == nullptr) return 0; *static_cast<vst_rect_t**>(pointer) = &editorRect_; return 1;
+            if (pointer == nullptr) return 0;
+            *static_cast<vst_rect_t**>(pointer) = &editorRect_;
+            return 1;
         case kVstEffectEditOpen: return self->openEditor(static_cast<HWND>(pointer)) ? 1 : 0;
-        case kVstEffectEditClose: self->closeEditor(); return 0;
+        case kVstEffectEditClose: (void)self->closeEditor(); return 0;
+#endif
         case kVstEffectEditIdle: return 0; // No polling: host parameter changes refresh the editor on demand.
         case kVstEffectGetCategory: return VST_EFFECT_CATEGORY_EFFECT;
         case kVstEffectSetBypass: self->bypass_.store(value != 0, std::memory_order_release); return 1;
@@ -3716,21 +3774,14 @@ private:
         auto* self = fromEffect(e); if (self == nullptr || i >= kParameterCount) return;
         v = clamp01f(v);
         if (i == 12) v = resolutionToNormalized(normalizedToResolution(v));
-        else if (i == 15) {
-            const int level = normalizedToProcessPriority(v);
-            v = processPriorityToNormalized(level);
-        } else if (i == kAntiBoostParameterIndex) {
+        else if (i == kAntiBoostParameterIndex) {
             v = v >= 0.5f && self->boostCorrection_.ready() ? 1.0f : 0.0f;
         } else if (i == kAvxParameterIndex) {
             v = v >= 0.5f && self->engine_.avxSupported() ? 1.0f : 0.0f;
         }
         const float previous = self->parameters_[i].load(std::memory_order_relaxed);
-        if (std::abs(previous - v) <= 1.0e-6f) {
-            if (i == 15) self->applyProcessPriority();
-            return;
-        }
+        if (std::abs(previous - v) <= 1.0e-6f) return;
         self->parameters_[i].store(v, std::memory_order_release);
-        if (i == 15) self->applyProcessPriority();
         self->requestEditorRefresh();
     }
     static float VST_FUNCTION_INTERFACE getParameter(vst_effect_t* e, uint32_t i) noexcept {
@@ -3812,24 +3863,24 @@ private:
     std::atomic<double> sampleRate_{44100.0};
     std::atomic<bool> bypass_{false};
     std::atomic<bool> mainsActive_{true};
+#if !defined(MUSE_HEADLESS)
+    SRWLOCK editorLifecycleLock_ = SRWLOCK_INIT;
+    std::atomic<bool> editorClosing_{false};
     std::atomic<HWND> editorWindow_{nullptr};
+    std::atomic<DWORD> editorThreadId_{0};
+    std::atomic<uint64_t> editorGeneration_{0};
     std::atomic<bool> editorRefreshPending_{false};
     std::array<HWND, kParameterCount> sliders_{};
     std::array<HWND, kParameterCount> valueLabels_{};
     HWND antiBoostCheck_ = nullptr;
     HWND avxCheck_ = nullptr;
+#endif
     std::array<ChannelWorker, 2> workers_{};
     AntiBoostCorrectionService boostCorrection_{};
     bool parallelWorkerReady_ = false;
-    MuseEsPerceptualPlugin* priorityNext_ = nullptr;
-    DWORD requestedProcessPriorityClass_ = NORMAL_PRIORITY_CLASS;
-    uint64_t priorityWriteOrder_ = 0;
-    bool priorityRegistered_ = false;
-    inline static SRWLOCK priorityLock_ = SRWLOCK_INIT;
-    inline static MuseEsPerceptualPlugin* priorityInstances_ = nullptr;
-    inline static DWORD savedProcessPriorityClass_ = 0;
-    inline static uint64_t priorityWriteOrderCounter_ = 0;
+#if !defined(MUSE_HEADLESS)
     inline static vst_rect_t editorRect_{0, 0, kEditorHeight, kEditorWidth};
+#endif
     int32_t blockSize_ = VST_DEFAULT_BLOCK_SIZE;
     std::atomic<double> preparedRate_{0.0};
     std::atomic<bool> prepared_{false};
