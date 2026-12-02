@@ -3267,7 +3267,7 @@ private:
         const uint64_t generation = gEditorGenerationCounter.fetch_add(1, std::memory_order_relaxed);
         editorGeneration_.store(generation, std::memory_order_release);
         editorRefreshPending_.store(false, std::memory_order_release);
-        HWND w = CreateWindowExW(0, kEditorClassName, L"MUSE Perceptual Focus v1.4.4 (GUI hardened)",
+        HWND w = CreateWindowExW(0, kEditorClassName, L"MUSE Perceptual Focus v1.4.6",
             WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
             0, 0, kEditorWidth, kEditorHeight, parent, nullptr, gModuleInstance, this);
         const bool created = w != nullptr && editorWindow_.load(std::memory_order_acquire) == w;
