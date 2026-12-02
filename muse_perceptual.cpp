@@ -1,5 +1,5 @@
 /*
- * MUSE Perceptual Focus v1.4.4 (FTZ/DAZ, selectable AVX1, parallel workers, predictive anti-boost guard)
+ * MUSE Perceptual Focus v1.4.5 (silence-aware DSP gate, FTZ/DAZ, selectable AVX1, parallel workers, predictive anti-boost guard)
  * Real-time, subtractive, preference-guided self-masking processor.
  * Build the baseline source normally. Compile this same file once more with
  * /DMUSE_AVX_KERNEL /arch:AVX to produce the optional AVX1 kernel object.
@@ -1591,6 +1591,106 @@ private:
     void* boostContext_ = nullptr;
 };
 
+// Host-callback-level silence gate. It deliberately works on the complete
+// stereo block so a quiet channel is never muted while the other is active.
+// The detector is allocation-free and uses double-precision accumulation so
+// subnormal float samples are promoted before the energy calculation.
+class StereoSilenceGate {
+public:
+    void reset() noexcept {
+        silentSamples_ = 0;
+        sleeping_ = false;
+    }
+
+    bool shouldBypass(const float* inputL, const float* inputR,
+                      std::size_t samples, double sampleRate) noexcept {
+        if (samples == 0 || !std::isfinite(sampleRate) ||
+            sampleRate < 8000.0 || sampleRate > 768000.0) {
+            reset();
+            return false;
+        }
+
+        constexpr double kSleepRms = 1.584893192461114e-5; // -96 dBFS
+        constexpr double kWakeRms = 3.162277660168379e-5;  // -90 dBFS
+        constexpr double kSleepPeak = 3.162277660168379e-5; // -90 dBFS
+        constexpr double kWakePeak = 6.30957344480193e-5;  // -84 dBFS
+        constexpr double kSleepRmsPower = kSleepRms * kSleepRms;
+        constexpr double kWakeRmsPower = kWakeRms * kWakeRms;
+        constexpr double kHoldSeconds = 0.300;
+
+        double sumSquaresL = 0.0;
+        double sumSquaresR = 0.0;
+        double peak = 0.0;
+        for (std::size_t i = 0; i < samples; ++i) {
+            const double left = inputL != nullptr ? static_cast<double>(inputL[i]) : 0.0;
+            const double right = inputR != nullptr ? static_cast<double>(inputR[i]) : 0.0;
+            // Invalid input must keep the DSP path alive so its existing
+            // sanitization remains responsible for handling it.
+            if (!std::isfinite(left) || !std::isfinite(right)) {
+                reset();
+                return false;
+            }
+            const double absLeft = std::abs(left);
+            const double absRight = std::abs(right);
+            peak = std::max(peak, std::max(absLeft, absRight));
+            // Most active-audio blocks can be rejected immediately. Only
+            // blocks whose peak is already below the sleep threshold need a
+            // complete RMS pass; a sleeping gate wakes on the higher peak.
+            if (!sleeping_ && peak > kSleepPeak) {
+                silentSamples_ = 0;
+                return false;
+            }
+            if (sleeping_ && peak >= kWakePeak) {
+                reset();
+                return false;
+            }
+            sumSquaresL += left * left;
+            sumSquaresR += right * right;
+        }
+
+        // Use the louder channel's RMS rather than averaging L and R together;
+        // a quiet signal on only one side must not be diluted by the silent side.
+        const double sampleCount = static_cast<double>(samples);
+        const double meanSquare = std::max(sumSquaresL, sumSquaresR) / sampleCount;
+        const bool wakeActivity = meanSquare >= kWakeRmsPower || peak >= kWakePeak;
+
+        if (sleeping_) {
+            if (wakeActivity) {
+                reset();
+                return false;
+            }
+            // Hysteresis: levels between the sleep and wake thresholds keep
+            // the gate asleep instead of repeatedly waking and sleeping.
+            return true;
+        }
+
+        const bool quiet = meanSquare <= kSleepRmsPower && peak <= kSleepPeak;
+        if (!quiet) {
+            silentSamples_ = 0;
+            return false;
+        }
+
+        const double requiredAsDouble = std::ceil(sampleRate * kHoldSeconds);
+        if (!std::isfinite(requiredAsDouble) || requiredAsDouble < 1.0) {
+            reset();
+            return false;
+        }
+        const uint64_t requiredSamples = static_cast<uint64_t>(requiredAsDouble);
+        const uint64_t current = std::min(silentSamples_, requiredSamples);
+        const uint64_t remaining = requiredSamples - current;
+        silentSamples_ = current + std::min<uint64_t>(static_cast<uint64_t>(samples), remaining);
+        if (silentSamples_ >= requiredSamples) {
+            sleeping_ = true;
+            return true;
+        }
+        return false;
+    }
+
+private:
+    uint64_t silentSamples_ = 0;
+    bool sleeping_ = false;
+};
+
 } // namespace muse_perceptual
 
 #ifdef MUSE_SELF_TEST
@@ -2272,6 +2372,47 @@ int main() {
 
     check(std::abs(sigmoidUnit(0.451) - sigmoidUnit(0.45)) < 0.01,
           "sigmoid control mapping remains continuous");
+
+    {
+        StereoSilenceGate gate;
+        std::array<float, 480> silentL{};
+        std::array<float, 480> silentR{};
+        bool sleptBeforeHold = false;
+        for (int block = 0; block < 29; ++block)
+            sleptBeforeHold = gate.shouldBypass(silentL.data(), silentR.data(),
+                                                silentL.size(), 48000.0);
+        check(!sleptBeforeHold,
+              "silence gate keeps DSP active until the full 300 ms hold has elapsed");
+        const bool sleptAtHold = gate.shouldBypass(silentL.data(), silentR.data(),
+                                                   silentL.size(), 48000.0);
+        check(sleptAtHold,
+              "silence gate bypasses DSP after 300 ms of continuous stereo silence");
+
+        // A level between the sleep and wake thresholds must not chatter the
+        // gate back on; an audible excursion on only one side must wake it.
+        silentL.fill(2.0e-5f);
+        silentR.fill(2.0e-5f);
+        check(gate.shouldBypass(silentL.data(), silentR.data(),
+                                silentL.size(), 48000.0),
+              "silence gate hysteresis holds in the sleep state between thresholds");
+        silentL.fill(0.0f);
+        silentR[0] = 1.0e-3f;
+        check(!gate.shouldBypass(silentL.data(), silentR.data(),
+                                 silentL.size(), 48000.0),
+              "a one-sample transient in either stereo channel wakes the complete DSP path");
+
+        gate.reset();
+        silentL.fill(0.0f);
+        silentR.fill(0.0f);
+        for (int block = 0; block < 30; ++block)
+            (void)gate.shouldBypass(silentL.data(), silentR.data(),
+                                    silentL.size(), 48000.0);
+        silentR[0] = std::numeric_limits<float>::quiet_NaN();
+        check(!gate.shouldBypass(silentL.data(), silentR.data(),
+                                 silentL.size(), 48000.0),
+              "non-finite input fails open to the existing DSP sanitization path");
+    }
+
     std::cout << "Failures: " << failures << '\n';
     return failures == 0 ? 0 : 1;
 }
@@ -2328,7 +2469,7 @@ constexpr int32_t kVstEffectCanDo = 51;
 constexpr int32_t kVstEffectGetVstVersion = 58;
 constexpr int32_t kVstHostGetVstVersion = 1;
 constexpr int32_t kVstVersion24 = 2400;
-constexpr int32_t kPluginVersion = 1304;
+constexpr int32_t kPluginVersion = 1305;
 constexpr int32_t kVstHostAutomate = 0;
 constexpr int32_t kVstHostBeginEdit = 43;
 constexpr int32_t kVstHostEndEdit = 44;
@@ -2336,12 +2477,13 @@ constexpr int32_t kVstHostEndEdit = 44;
 // The existing 16 parameter indices and normalized ranges remain stable;
 // retain MESA so saved host states stay compatible.
 constexpr int32_t kPluginUniqueId = static_cast<int32_t>(VST_FOURCC('M', 'E', 'S', 'A'));
-constexpr std::size_t kParameterCount = 18;
+constexpr std::size_t kParameterCount = 19;
 #if !defined(MUSE_HEADLESS)
 constexpr std::size_t kVisibleSliderCount = 16;
 #endif
 constexpr std::size_t kAntiBoostParameterIndex = 16;
 constexpr std::size_t kAvxParameterIndex = 17;
+constexpr std::size_t kSilenceGateParameterIndex = 18;
 #if !defined(MUSE_HEADLESS)
 constexpr UINT kEditorRefreshMessage = WM_APP + 0x62;
 constexpr UINT kEditorCloseMessage = WM_APP + 0x63;
@@ -2349,12 +2491,13 @@ constexpr int kEditorSliderIdBase = 5200;
 constexpr int kEditorPresetButtonId = 5400;
 constexpr int kEditorAntiBoostId = 5500;
 constexpr int kEditorAvxId = 5501;
+constexpr int kEditorSilenceGateId = 5502;
 constexpr int kParametersPerColumn = 8; // 16 parameters / 2 columns = 8 per column
 constexpr int kEditorWidth = 1120;
 constexpr int kEditorHeight = 480;
 constexpr int kEditorFirstRowY = 112;
 constexpr int kEditorRowHeight = 39;
-constexpr wchar_t kEditorClassName[] = L"muse_Perceptual_v134_Editor";
+constexpr wchar_t kEditorClassName[] = L"muse_Perceptual_v135_Editor";
 #endif
 
 // Parameter 15 is retained for preset/configuration compatibility. It is now
@@ -2365,7 +2508,8 @@ constexpr std::array<const wchar_t*, kParameterCount> kParameterNamesWide = {
     L"Focus Amount", L"Mask Sensitivity", L"Sigmoid Softness", L"Maximum Reduction",
     L"Energy Preference", L"Body", L"Vocal", L"Presence", L"Articulation", L"Air",
     L"Focus Width", L"Responsiveness", L"Band Resolution", L"Stereo Link", L"Detector Update",
-    L"Legacy Priority (disabled)", L"Preemptive Anti-Boost", L"Use AVX1"
+    L"Legacy Priority (disabled)", L"Preemptive Anti-Boost", L"Use AVX1",
+    L"Silence Gate"
 };
 #endif
 constexpr std::array<const char*, kParameterCount> kParameterNames = {
@@ -2373,10 +2517,10 @@ constexpr std::array<const char*, kParameterCount> kParameterNames = {
     "Energy Preference", "Body", "Vocal", "Presence", "Articulation", "Air",
     "Focus Width", "Responsiveness", "Band Resolution", "Stereo Link", "Detector Update",
     // Keep this VST parameter name stable for saved Equalizer APO configurations.
-    "Worker Priority", "Preemptive Anti-Boost", "Use AVX1"
+    "Worker Priority", "Preemptive Anti-Boost", "Use AVX1", "Silence Gate"
 };
 constexpr std::array<const char*, kParameterCount> kParameterLabels = {
-    "%", "%", "%", "dB", "%", "%", "%", "%", "%", "%", "Bark", "%", "bands", "%", "Hz", "level", "on/off", "on/off"
+    "%", "%", "%", "dB", "%", "%", "%", "%", "%", "%", "Bark", "%", "bands", "%", "Hz", "level", "on/off", "on/off", "on/off"
 };
 
 inline float clamp01f(float x) noexcept {
@@ -3030,6 +3174,7 @@ private:
         parameters_[15].store(0.5f); // Reserved legacy value; no scheduling side effect.
         parameters_[kAntiBoostParameterIndex].store(0.0f);
         parameters_[kAvxParameterIndex].store(engine_.avxSupported() ? 1.0f : 0.0f);
+        parameters_[kSilenceGateParameterIndex].store(1.0f); // Automatic near-silence DSP suspension.
     }
     Parameters makeParameters() const noexcept {
         Parameters p;
@@ -3062,7 +3207,8 @@ private:
             return;
         }
         if (i == static_cast<int32_t>(kAntiBoostParameterIndex) ||
-            i == static_cast<int32_t>(kAvxParameterIndex)) {
+            i == static_cast<int32_t>(kAvxParameterIndex) ||
+            i == static_cast<int32_t>(kSilenceGateParameterIndex)) {
             std::snprintf(text, sizeof(text), "%s", n >= 0.5 ? "On" : "Off");
             copyVstString(dst, VST_BUFFER_SIZE_PARAM_VALUE, text);
             return;
@@ -3234,7 +3380,8 @@ private:
             dst[cap - 1] = L'\0';
             return;
         }
-        if (i == kAntiBoostParameterIndex || i == kAvxParameterIndex) {
+        if (i == kAntiBoostParameterIndex || i == kAvxParameterIndex ||
+            i == kSilenceGateParameterIndex) {
             std::swprintf(dst, cap, L"%ls",
                 parameters_[i].load(std::memory_order_acquire) >= 0.5f ? L"On" : L"Off");
             dst[cap - 1] = L'\0';
@@ -3257,7 +3404,8 @@ private:
             dst[cap - 1] = L'\0';
             return;
         }
-        if (i == kAntiBoostParameterIndex || i == kAvxParameterIndex) {
+        if (i == kAntiBoostParameterIndex || i == kAvxParameterIndex ||
+            i == kSilenceGateParameterIndex) {
             std::swprintf(dst, cap, L"%ls",
                 parameters_[i].load(std::memory_order_acquire) >= 0.5f ? L"1" : L"0");
             dst[cap - 1] = L'\0';
@@ -3288,13 +3436,20 @@ private:
         if (CreateWindowExW(0, L"STATIC", L"PREFERRED REGIONS / RESOLUTION / STEREO",
             style, 568, 58, 500, 20, w, nullptr, gModuleInstance, nullptr) == nullptr) return false;
         avxCheck_ = CreateWindowExW(0, L"BUTTON",
-            L"Use AVX1 kernel (diagnostic compatibility option)",
+            L"Use AVX1 kernel (diagnostic)",
             style | WS_TABSTOP | BS_AUTOCHECKBOX,
-            18, 82, 500, 24, w,
+            18, 82, 225, 24, w,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(kEditorAvxId)),
             gModuleInstance, nullptr);
         if (avxCheck_ == nullptr) return false;
         if (!engine_.avxSupported()) EnableWindow(avxCheck_, FALSE);
+        silenceGateCheck_ = CreateWindowExW(0, L"BUTTON",
+            L"Skip DSP during near-silence",
+            style | WS_TABSTOP | BS_AUTOCHECKBOX,
+            250, 82, 300, 24, w,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kEditorSilenceGateId)),
+            gModuleInstance, nullptr);
+        if (silenceGateCheck_ == nullptr) return false;
         const bool antiBoostAvailable = boostCorrection_.ready();
         antiBoostCheck_ = CreateWindowExW(0, L"BUTTON",
             antiBoostAvailable
@@ -3371,6 +3526,13 @@ private:
             if (SendMessageW(avxCheck_, BM_GETCHECK, 0, 0) != checked)
                 SendMessageW(avxCheck_, BM_SETCHECK, checked, 0);
         }
+        if (silenceGateCheck_ != nullptr) {
+            const LRESULT checked =
+                parameters_[kSilenceGateParameterIndex].load(std::memory_order_acquire) >= 0.5f
+                    ? BST_CHECKED : BST_UNCHECKED;
+            if (SendMessageW(silenceGateCheck_, BM_GETCHECK, 0, 0) != checked)
+                SendMessageW(silenceGateCheck_, BM_SETCHECK, checked, 0);
+        }
     }
     void setFromEditor(std::size_t i, int position, bool commitToHost) noexcept {
         if (i >= kParameterCount || i == 15) return;
@@ -3379,6 +3541,8 @@ private:
             v = position >= 500 && boostCorrection_.ready() ? 1.0f : 0.0f;
         else if (i == kAvxParameterIndex)
             v = position >= 500 && engine_.avxSupported() ? 1.0f : 0.0f;
+        else if (i == kSilenceGateParameterIndex)
+            v = position >= 500 ? 1.0f : 0.0f;
         if (i == 12) {
             const int mode = normalizedToResolution(v);
             v = resolutionToNormalized(mode);
@@ -3633,6 +3797,12 @@ private:
                 self->setFromEditor(kAvxParameterIndex, enabled ? 1000 : 0, true);
                 return 0;
             }
+            if (id == kEditorSilenceGateId && notification == BN_CLICKED) {
+                const bool enabled = SendMessageW(
+                    self->silenceGateCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                self->setFromEditor(kSilenceGateParameterIndex, enabled ? 1000 : 0, true);
+                return 0;
+            }
             if (notification == EN_SETFOCUS && id >= kEditorSliderIdBase + 100 &&
                 id < kEditorSliderIdBase + 100 + static_cast<int>(kParameterCount)) {
                 const std::size_t index = static_cast<std::size_t>(id - kEditorSliderIdBase - 100);
@@ -3666,6 +3836,7 @@ private:
             self->valueLabels_.fill(nullptr);
             self->antiBoostCheck_ = nullptr;
             self->avxCheck_ = nullptr;
+            self->silenceGateCheck_ = nullptr;
             SetWindowLongPtrW(w, GWLP_USERDATA, 0);
             return DefWindowProcW(w, msg, wp, lp);
         }
@@ -3778,6 +3949,8 @@ private:
             v = v >= 0.5f && self->boostCorrection_.ready() ? 1.0f : 0.0f;
         } else if (i == kAvxParameterIndex) {
             v = v >= 0.5f && self->engine_.avxSupported() ? 1.0f : 0.0f;
+        } else if (i == kSilenceGateParameterIndex) {
+            v = v >= 0.5f ? 1.0f : 0.0f;
         }
         const float previous = self->parameters_[i].load(std::memory_order_relaxed);
         if (std::abs(previous - v) <= 1.0e-6f) return;
@@ -3813,6 +3986,17 @@ private:
         const bool bypass = self->bypass_.load(std::memory_order_acquire) ||
             !self->mainsActive_.load(std::memory_order_acquire) || !ready;
         if (bypass) {
+            self->silenceGate_.reset();
+            processBypass(inL, inR, outL, outR, samples, accumulate);
+            return;
+        }
+        const bool silenceGateEnabled =
+            self->parameters_[kSilenceGateParameterIndex].load(std::memory_order_acquire) >= 0.5f;
+        if (!silenceGateEnabled) {
+            self->silenceGate_.reset();
+        } else if (self->silenceGate_.shouldBypass(
+                       inL, inR, static_cast<std::size_t>(samples),
+                       self->sampleRate_.load(std::memory_order_acquire))) {
             processBypass(inL, inR, outL, outR, samples, accumulate);
             return;
         }
@@ -3845,6 +4029,7 @@ private:
         const double sr = sampleRate_.load(std::memory_order_acquire);
         prepared_.store(false, std::memory_order_release);
         const bool ok = engine_.prepare(sr);
+        silenceGate_.reset();
         if (ok) {
             engine_.setAvxEnabled(
                 parameters_[kAvxParameterIndex].load(std::memory_order_acquire) >= 0.5f);
@@ -3863,6 +4048,7 @@ private:
     std::atomic<double> sampleRate_{44100.0};
     std::atomic<bool> bypass_{false};
     std::atomic<bool> mainsActive_{true};
+    StereoSilenceGate silenceGate_{};
 #if !defined(MUSE_HEADLESS)
     SRWLOCK editorLifecycleLock_ = SRWLOCK_INIT;
     std::atomic<bool> editorClosing_{false};
@@ -3874,6 +4060,7 @@ private:
     std::array<HWND, kParameterCount> valueLabels_{};
     HWND antiBoostCheck_ = nullptr;
     HWND avxCheck_ = nullptr;
+    HWND silenceGateCheck_ = nullptr;
 #endif
     std::array<ChannelWorker, 2> workers_{};
     AntiBoostCorrectionService boostCorrection_{};
