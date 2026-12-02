@@ -1,5 +1,5 @@
 /*
- * MUSE Perceptual Focus v1.4.6 (silence-aware DSP gate, FTZ/DAZ, selectable AVX1, parallel workers, predictive anti-boost guard)
+ * MUSE Perceptual Focus v1.5.0(silence-aware DSP gate, FTZ/DAZ, selectable AVX1, parallel workers, predictive anti-boost guard)
  * Real-time, subtractive, preference-guided self-masking processor.
  * Build the baseline source normally. Compile this same file once more with
  * /DMUSE_AVX_KERNEL /arch:AVX to produce the optional AVX1 kernel object.
@@ -16,31 +16,32 @@
 
 extern "C" void muse_avx_make_bands(
     int splitCount, int bandCount, float input,
-    const float* b0, const float* b1, const float* b2,
-    const float* a1, const float* a2,
-    float* z1, float* z2, float* low, float* band) noexcept {
-    const __m256 x = _mm256_set1_ps(input);
+    const double* b0, const double* b1, const double* b2,
+    const double* a1, const double* a2,
+    double* z1, double* z2, float* low, float* band) noexcept {
+    const __m256d x = _mm256_set1_pd(static_cast<double>(input));
     int i = 0;
-    for (; i + 8 <= splitCount; i += 8) {
-        const __m256 y = _mm256_add_ps(
-            _mm256_mul_ps(_mm256_loadu_ps(b0 + i), x),
-            _mm256_loadu_ps(z1 + i));
-        const __m256 nz1 = _mm256_add_ps(
-            _mm256_sub_ps(_mm256_mul_ps(_mm256_loadu_ps(b1 + i), x),
-                          _mm256_mul_ps(_mm256_loadu_ps(a1 + i), y)),
-            _mm256_loadu_ps(z2 + i));
-        const __m256 nz2 = _mm256_sub_ps(
-            _mm256_mul_ps(_mm256_loadu_ps(b2 + i), x),
-            _mm256_mul_ps(_mm256_loadu_ps(a2 + i), y));
-        _mm256_storeu_ps(low + i, y);
-        _mm256_storeu_ps(z1 + i, nz1);
-        _mm256_storeu_ps(z2 + i, nz2);
+    for (; i + 4 <= splitCount; i += 4) {
+        const __m256d y = _mm256_add_pd(
+            _mm256_mul_pd(_mm256_loadu_pd(b0 + i), x),
+            _mm256_loadu_pd(z1 + i));
+        const __m256d nz1 = _mm256_add_pd(
+            _mm256_sub_pd(_mm256_mul_pd(_mm256_loadu_pd(b1 + i), x),
+                          _mm256_mul_pd(_mm256_loadu_pd(a1 + i), y)),
+            _mm256_loadu_pd(z2 + i));
+        const __m256d nz2 = _mm256_sub_pd(
+            _mm256_mul_pd(_mm256_loadu_pd(b2 + i), x),
+            _mm256_mul_pd(_mm256_loadu_pd(a2 + i), y));
+        _mm_storeu_ps(low + i, _mm256_cvtpd_ps(y));
+        _mm256_storeu_pd(z1 + i, nz1);
+        _mm256_storeu_pd(z2 + i, nz2);
     }
     for (; i < splitCount; ++i) {
-        const float y = b0[i] * input + z1[i];
-        const float nz1 = b1[i] * input - a1[i] * y + z2[i];
-        const float nz2 = b2[i] * input - a2[i] * y;
-        low[i] = y; z1[i] = nz1; z2[i] = nz2;
+        const double xScalar = static_cast<double>(input);
+        const double y = b0[i] * xScalar + z1[i];
+        const double nz1 = b1[i] * xScalar - a1[i] * y + z2[i];
+        const double nz2 = b2[i] * xScalar - a2[i] * y;
+        low[i] = static_cast<float>(y); z1[i] = nz1; z2[i] = nz2;
     }
     band[0] = low[0];
     for (int k = 1; k < splitCount; ++k) band[k] = low[k] - low[k - 1];
@@ -107,9 +108,9 @@ extern "C" void muse_avx_update_powers(
 
 extern "C" void muse_avx_make_bands(
     int splitCount, int bandCount, float input,
-    const float* b0, const float* b1, const float* b2,
-    const float* a1, const float* a2,
-    float* z1, float* z2, float* low, float* band) noexcept;
+    const double* b0, const double* b1, const double* b2,
+    const double* a1, const double* a2,
+    double* z1, double* z2, float* low, float* band) noexcept;
 extern "C" void muse_avx_update_powers(
     int bandCount, const float* bands, float* power,
     float attackAlpha, float releaseAlpha) noexcept;
@@ -284,11 +285,14 @@ struct Parameters {
 };
 
 struct FilterCoefficients {
-    std::array<float, kMaxSplits> b0{};
-    std::array<float, kMaxSplits> b1{};
-    std::array<float, kMaxSplits> b2{};
-    std::array<float, kMaxSplits> a1{};
-    std::array<float, kMaxSplits> a2{};
+    double sampleRate = 0.0;
+    double predictionLogMin = 0.0;
+    double predictionLogStep = 0.0;
+    std::array<double, kMaxSplits> b0{};
+    std::array<double, kMaxSplits> b1{};
+    std::array<double, kMaxSplits> b2{};
+    std::array<double, kMaxSplits> a1{};
+    std::array<double, kMaxSplits> a2{};
 };
 
 struct BandConfiguration {
@@ -310,14 +314,15 @@ struct BandConfiguration {
 
 struct ChannelState {
     // Structure-of-arrays: independent biquad states are SIMD-friendly.
-    std::array<float, kMaxSplits> z1{};
-    std::array<float, kMaxSplits> z2{};
+    std::array<double, kMaxSplits> z1{};
+    std::array<double, kMaxSplits> z2{};
     std::array<float, kMaxSplits> low{};
     std::array<float, kMaxBands> power{};
     std::array<float, kMaxBands> band{};
 };
 
 constexpr int kPredictionFrequencyPoints = 4096;
+constexpr double kPredictionMinimumFrequencyHz = 0.01;
 constexpr double kPredictionCeiling = 0.999;
 struct ResponsePeak {
     double magnitude = 1.0;
@@ -332,20 +337,44 @@ inline std::complex<double> lowpassResponse(const FilterCoefficients& filters,
                                             const std::complex<double>& z2) noexcept {
     const std::size_t k = static_cast<std::size_t>(split);
     const std::complex<double> numerator =
-        static_cast<double>(filters.b0[k]) +
-        static_cast<double>(filters.b1[k]) * z1 +
-        static_cast<double>(filters.b2[k]) * z2;
+        filters.b0[k] + filters.b1[k] * z1 + filters.b2[k] * z2;
     const std::complex<double> denominator =
-        1.0 + static_cast<double>(filters.a1[k]) * z1 +
-        static_cast<double>(filters.a2[k]) * z2;
+        1.0 + filters.a1[k] * z1 + filters.a2[k] * z2;
+    if (!std::isfinite(denominator.real()) || !std::isfinite(denominator.imag()) ||
+        std::norm(denominator) <= std::numeric_limits<double>::min())
+        return {std::numeric_limits<double>::quiet_NaN(),
+                std::numeric_limits<double>::quiet_NaN()};
     return numerator / denominator;
 }
 
-inline ResponsePeak measureResponseAtFrequencyIndex(
+inline double predictionFrequencyHz(const FilterCoefficients& filters,
+                                    double frequencyIndex) noexcept {
+    if (!std::isfinite(filters.sampleRate) || filters.sampleRate <= 0.0 ||
+        !std::isfinite(frequencyIndex))
+        return std::numeric_limits<double>::quiet_NaN();
+    if (frequencyIndex <= 0.0) return 0.0;
+    if (frequencyIndex >= static_cast<double>(kPredictionFrequencyPoints))
+        return filters.sampleRate * 0.5;
+    const double t = (frequencyIndex - 1.0) /
+                     static_cast<double>(kPredictionFrequencyPoints - 1);
+    return std::exp(filters.predictionLogMin + t * filters.predictionLogStep);
+}
+
+inline bool isFiniteResponsePeak(const ResponsePeak& peak) noexcept {
+    return std::isfinite(peak.magnitude) && std::isfinite(peak.real) &&
+           std::isfinite(peak.imag);
+}
+
+inline std::complex<double> reconstructionResponseAtFrequencyHz(
     const FilterCoefficients& filters, int bandCount,
-    const std::array<float, kMaxBands>& gains, double frequencyIndex) noexcept {
-    const double omega = kPi * frequencyIndex /
-                         static_cast<double>(kPredictionFrequencyPoints);
+    const std::array<float, kMaxBands>& gains, double frequencyHz) noexcept {
+    if (bandCount < 2 || bandCount > static_cast<int>(kMaxBands) ||
+        !std::isfinite(filters.sampleRate) || filters.sampleRate <= 0.0 ||
+        !std::isfinite(frequencyHz) || frequencyHz < 0.0 ||
+        frequencyHz > filters.sampleRate * 0.5)
+        return {std::numeric_limits<double>::quiet_NaN(),
+                std::numeric_limits<double>::quiet_NaN()};
+    const double omega = 2.0 * kPi * frequencyHz / filters.sampleRate;
     const std::complex<double> z1(std::cos(omega), -std::sin(omega));
     const std::complex<double> z2 = z1 * z1;
     std::complex<double> response(gains[static_cast<std::size_t>(bandCount - 1)], 0.0);
@@ -353,8 +382,23 @@ inline ResponsePeak measureResponseAtFrequencyIndex(
         const std::size_t k = static_cast<std::size_t>(i);
         const double delta = static_cast<double>(gains[k] - gains[k + 1]);
         if (std::abs(delta) <= 1.0e-12) continue;
-        response += delta * lowpassResponse(filters, i, z1, z2);
+        const std::complex<double> lowpass = lowpassResponse(filters, i, z1, z2);
+        if (!std::isfinite(lowpass.real()) || !std::isfinite(lowpass.imag()))
+            return {std::numeric_limits<double>::quiet_NaN(),
+                    std::numeric_limits<double>::quiet_NaN()};
+        response += delta * lowpass;
+        if (!std::isfinite(response.real()) || !std::isfinite(response.imag()))
+            return {std::numeric_limits<double>::quiet_NaN(),
+                    std::numeric_limits<double>::quiet_NaN()};
     }
+    return response;
+}
+
+inline ResponsePeak measureResponseAtFrequencyIndex(
+    const FilterCoefficients& filters, int bandCount,
+    const std::array<float, kMaxBands>& gains, double frequencyIndex) noexcept {
+    const std::complex<double> response = reconstructionResponseAtFrequencyHz(
+        filters, bandCount, gains, predictionFrequencyHz(filters, frequencyIndex));
     return ResponsePeak{std::abs(response), frequencyIndex,
                         response.real(), response.imag()};
 }
@@ -364,9 +408,12 @@ inline ResponsePeak refineResponsePeak(
     const std::array<float, kMaxBands>& gains, ResponsePeak peak) noexcept {
     constexpr double kGoldenRatio = 0.6180339887498948482;
     constexpr int kRefinementIterations = 20;
+    if (!isFiniteResponsePeak(peak)) return peak;
     const double center = std::max(0.0, std::min(
         static_cast<double>(kPredictionFrequencyPoints), peak.frequencyIndex));
-    double lower = std::max(0.0, center - 1.0);
+    if (center <= 0.0) return measureResponseAtFrequencyIndex(
+        filters, bandCount, gains, 0.0);
+    double lower = std::max(1.0, center - 1.0);
     double upper = std::min(static_cast<double>(kPredictionFrequencyPoints), center + 1.0);
     if (upper <= lower) return measureResponseAtFrequencyIndex(
         filters, bandCount, gains, center);
@@ -379,6 +426,8 @@ inline ResponsePeak refineResponsePeak(
         filters, bandCount, gains, leftIndex);
     ResponsePeak right = measureResponseAtFrequencyIndex(
         filters, bandCount, gains, rightIndex);
+    if (!isFiniteResponsePeak(left) || !isFiniteResponsePeak(right))
+        return ResponsePeak{std::numeric_limits<double>::infinity(), center, 0.0, 0.0};
     if (left.magnitude > best.magnitude) best = left;
     if (right.magnitude > best.magnitude) best = right;
 
@@ -390,6 +439,8 @@ inline ResponsePeak refineResponsePeak(
             rightIndex = lower + kGoldenRatio * (upper - lower);
             right = measureResponseAtFrequencyIndex(
                 filters, bandCount, gains, rightIndex);
+            if (!isFiniteResponsePeak(right))
+                return ResponsePeak{std::numeric_limits<double>::infinity(), center, 0.0, 0.0};
             if (right.magnitude > best.magnitude) best = right;
         } else {
             upper = rightIndex;
@@ -398,11 +449,14 @@ inline ResponsePeak refineResponsePeak(
             leftIndex = upper - kGoldenRatio * (upper - lower);
             left = measureResponseAtFrequencyIndex(
                 filters, bandCount, gains, leftIndex);
+            if (!isFiniteResponsePeak(left))
+                return ResponsePeak{std::numeric_limits<double>::infinity(), center, 0.0, 0.0};
             if (left.magnitude > best.magnitude) best = left;
         }
     }
     const ResponsePeak midpoint = measureResponseAtFrequencyIndex(
         filters, bandCount, gains, 0.5 * (lower + upper));
+    if (!isFiniteResponsePeak(midpoint)) return midpoint;
     return midpoint.magnitude > best.magnitude ? midpoint : best;
 }
 
@@ -418,23 +472,17 @@ inline ResponsePeak measureMaximumResponseRange(
     endFrequencyIndex = std::max(beginFrequencyIndex, std::min(
         kPredictionFrequencyPoints + 1, endFrequencyIndex));
     for (int bin = beginFrequencyIndex; bin < endFrequencyIndex; ++bin) {
-        const double omega = kPi * static_cast<double>(bin) /
-                             static_cast<double>(kPredictionFrequencyPoints);
-        const std::complex<double> z1(std::cos(omega), -std::sin(omega));
-        const std::complex<double> z2 = z1 * z1;
-        std::complex<double> response(gains[static_cast<std::size_t>(bandCount - 1)], 0.0);
-        for (int i = 0; i < bandCount - 1; ++i) {
-            const std::size_t k = static_cast<std::size_t>(i);
-            const double delta = static_cast<double>(gains[k] - gains[k + 1]);
-            if (std::abs(delta) <= 1.0e-12) continue;
-            response += delta * lowpassResponse(filters, i, z1, z2);
-        }
-        const double magnitude = std::abs(response);
+        const ResponsePeak sampled = measureResponseAtFrequencyIndex(
+            filters, bandCount, gains, static_cast<double>(bin));
+        if (!isFiniteResponsePeak(sampled))
+            return ResponsePeak{std::numeric_limits<double>::infinity(),
+                                static_cast<double>(bin), 0.0, 0.0};
+        const double magnitude = sampled.magnitude;
         if (magnitude > peak.magnitude) {
             peak.magnitude = magnitude;
             peak.frequencyIndex = static_cast<double>(bin);
-            peak.real = response.real();
-            peak.imag = response.imag();
+            peak.real = sampled.real;
+            peak.imag = sampled.imag;
         }
     }
     return peak;
@@ -462,7 +510,7 @@ inline bool constrainGainProfile(const FilterCoefficients& filters, int bandCoun
         const ResponsePeak sampled = measure != nullptr
             ? measure(measureContext, filters, bandCount, profile)
             : measureMaximumResponse(filters, bandCount, profile);
-        return std::isfinite(sampled.magnitude)
+        return isFiniteResponsePeak(sampled)
             ? refineResponsePeak(filters, bandCount, profile, sampled)
             : sampled;
     };
@@ -471,13 +519,13 @@ inline bool constrainGainProfile(const FilterCoefficients& filters, int bandCoun
             clampf(gains[static_cast<std::size_t>(i)], 0.0f, 1.0f);
 
     ResponsePeak peak = scan(gains);
-    if (!std::isfinite(peak.magnitude)) return false;
+    if (!isFiniteResponsePeak(peak)) return false;
     if (peak.magnitude <= kPredictionCeiling) return true;
 
     std::array<std::complex<double>, kMaxBands> bandResponses{};
     std::array<double, kMaxBands> direction{};
-    const double omega = kPi * static_cast<double>(peak.frequencyIndex) /
-                         static_cast<double>(kPredictionFrequencyPoints);
+    const double omega = 2.0 * kPi *
+        predictionFrequencyHz(filters, peak.frequencyIndex) / filters.sampleRate;
     std::complex<double> previousLowpass(0.0, 0.0);
     const std::complex<double> z1(std::cos(omega), -std::sin(omega));
     const std::complex<double> z2 = z1 * z1;
@@ -529,7 +577,7 @@ inline bool constrainGainProfile(const FilterCoefficients& filters, int bandCoun
     }
 
     peak = scan(gains);
-    if (!std::isfinite(peak.magnitude)) return false;
+    if (!isFiniteResponsePeak(peak)) return false;
     for (int attempt = 0; peak.magnitude > kPredictionCeiling && attempt < 3; ++attempt) {
         const float globalScale = static_cast<float>(
             (kPredictionCeiling - 1.0e-6) / std::max(peak.magnitude, 1.0e-12));
@@ -537,7 +585,7 @@ inline bool constrainGainProfile(const FilterCoefficients& filters, int bandCoun
             gains[static_cast<std::size_t>(i)] *= globalScale;
         usedGlobalFallback = true;
         peak = scan(gains);
-        if (!std::isfinite(peak.magnitude)) return false;
+        if (!isFiniteResponsePeak(peak)) return false;
     }
     return peak.magnitude <= kPredictionCeiling;
 }
@@ -851,25 +899,31 @@ public:
                                     int frequencyPoints) const noexcept {
         if (activeConfig_ == nullptr || frequencyPoints < 2) return 0.0;
         double peak = 0.0;
-        const int splits = activeConfig_->splitCount;
-        const auto& f = activeConfig_->filters;
         for (int bin = 0; bin <= frequencyPoints; ++bin) {
-            const double omega = kPi * static_cast<double>(bin) /
-                                 static_cast<double>(frequencyPoints);
-            const std::complex<double> z1(std::cos(omega), -std::sin(omega));
-            const std::complex<double> z2 = z1 * z1;
-            std::complex<double> response(gains[static_cast<std::size_t>(activeConfig_->bandCount - 1)], 0.0);
-            for (int i = 0; i < splits; ++i) {
-                const std::size_t k = static_cast<std::size_t>(i);
-                const std::complex<double> numerator =
-                    static_cast<double>(f.b0[k]) + static_cast<double>(f.b1[k]) * z1 +
-                    static_cast<double>(f.b2[k]) * z2;
-                const std::complex<double> denominator =
-                    1.0 + static_cast<double>(f.a1[k]) * z1 + static_cast<double>(f.a2[k]) * z2;
-                const std::complex<double> lowpass = numerator / denominator;
-                const double delta = static_cast<double>(gains[k] - gains[k + 1]);
-                response += delta * lowpass;
-            }
+            const double frequencyHz = activeConfig_->filters.sampleRate * 0.5 *
+                static_cast<double>(bin) / static_cast<double>(frequencyPoints);
+            const auto response = reconstructionResponseAtFrequencyHz(
+                activeConfig_->filters, activeConfig_->bandCount, gains, frequencyHz);
+            if (!std::isfinite(response.real()) || !std::isfinite(response.imag()))
+                return std::numeric_limits<double>::infinity();
+            peak = std::max(peak, std::abs(response));
+        }
+        return peak;
+    }
+    double maxReconstructionResponseForModeReference(
+        int mode, const std::array<float, kMaxBands>& gains,
+        int frequencyPoints) const noexcept {
+        if (frequencyPoints < 2) return std::numeric_limits<double>::infinity();
+        mode = std::max(0, std::min(4, mode));
+        const BandConfiguration& config = configurations_[static_cast<std::size_t>(mode)];
+        double peak = 0.0;
+        for (int bin = 0; bin <= frequencyPoints; ++bin) {
+            const double frequencyHz = config.filters.sampleRate * 0.5 *
+                static_cast<double>(bin) / static_cast<double>(frequencyPoints);
+            const auto response = reconstructionResponseAtFrequencyHz(
+                config.filters, config.bandCount, gains, frequencyHz);
+            if (!std::isfinite(response.real()) || !std::isfinite(response.imag()))
+                return std::numeric_limits<double>::infinity();
             peak = std::max(peak, std::abs(response));
         }
         return peak;
@@ -1030,7 +1084,7 @@ public:
 
 private:
     static void resetChannel(ChannelState& ch) noexcept {
-        ch.z1.fill(0.0f); ch.z2.fill(0.0f); ch.low.fill(0.0f);
+        ch.z1.fill(0.0); ch.z2.fill(0.0); ch.low.fill(0.0f);
         ch.power.fill(0.0f); ch.band.fill(0.0f);
     }
 
@@ -1038,6 +1092,11 @@ private:
         if (bandCount != 32 && bandCount != 64 && bandCount != 128 &&
             bandCount != 256 && bandCount != 512) return false;
         cfg.filters = FilterCoefficients{};
+        cfg.filters.sampleRate = sampleRate;
+        cfg.filters.predictionLogMin = std::log(kPredictionMinimumFrequencyHz);
+        cfg.filters.predictionLogStep =
+            (std::log(sampleRate * 0.5) - cfg.filters.predictionLogMin) /
+            static_cast<double>(kPredictionFrequencyPoints - 1);
         cfg.centerHz.fill(0.0);
         cfg.centerBark.fill(0.0);
         cfg.spreadOffsets.fill(0);
@@ -1063,11 +1122,22 @@ private:
             constexpr double q = 0.70710678118654752440;
             const double alpha = s / (2.0 * q);
             const double a0 = 1.0 + alpha;
-            cfg.filters.b0[static_cast<std::size_t>(i)] = static_cast<float>(((1.0 - c) * 0.5) / a0);
-            cfg.filters.b1[static_cast<std::size_t>(i)] = static_cast<float>((1.0 - c) / a0);
+            cfg.filters.b0[static_cast<std::size_t>(i)] = ((1.0 - c) * 0.5) / a0;
+            cfg.filters.b1[static_cast<std::size_t>(i)] = (1.0 - c) / a0;
             cfg.filters.b2[static_cast<std::size_t>(i)] = cfg.filters.b0[static_cast<std::size_t>(i)];
-            cfg.filters.a1[static_cast<std::size_t>(i)] = static_cast<float>((-2.0 * c) / a0);
-            cfg.filters.a2[static_cast<std::size_t>(i)] = static_cast<float>((1.0 - alpha) / a0);
+            cfg.filters.a1[static_cast<std::size_t>(i)] = (-2.0 * c) / a0;
+            cfg.filters.a2[static_cast<std::size_t>(i)] = (1.0 - alpha) / a0;
+            const double a1 = cfg.filters.a1[static_cast<std::size_t>(i)];
+            const double a2 = cfg.filters.a2[static_cast<std::size_t>(i)];
+            const double dcStability = (1.0 + a1) + a2;
+            const double nyquistStability = (1.0 - a1) + a2;
+            const double poleStability = 1.0 - a2;
+            if (!std::isfinite(cfg.filters.b0[static_cast<std::size_t>(i)]) ||
+                !std::isfinite(cfg.filters.b1[static_cast<std::size_t>(i)]) ||
+                !std::isfinite(a1) || !std::isfinite(a2) ||
+                dcStability <= 0.0 || nyquistStability <= 0.0 ||
+                poleStability <= 0.0)
+                return false;
             splitHz[static_cast<std::size_t>(i)] = cutoff;
         }
         cfg.centerHz[0] = splitHz[0] * 0.5;
@@ -1311,6 +1381,7 @@ private:
             return;
         }
         // Independent filters are stored in SoA form; /O2 can vectorize this loop.
+        const double x = static_cast<double>(input);
 #if defined(_MSC_VER)
 #pragma loop(ivdep)
 #elif defined(__GNUC__) && !defined(__clang__)
@@ -1318,12 +1389,12 @@ private:
 #endif
         for (int i = 0; i < cfg.splitCount; ++i) {
             const std::size_t k = static_cast<std::size_t>(i);
-            const float y = f.b0[k] * input + ch.z1[k];
-            const float nextZ1 = f.b1[k] * input - f.a1[k] * y + ch.z2[k];
-            const float nextZ2 = f.b2[k] * input - f.a2[k] * y;
+            const double y = f.b0[k] * x + ch.z1[k];
+            const double nextZ1 = f.b1[k] * x - f.a1[k] * y + ch.z2[k];
+            const double nextZ2 = f.b2[k] * x - f.a2[k] * y;
             ch.z1[k] = nextZ1;
             ch.z2[k] = nextZ2;
-            ch.low[k] = y;
+            ch.low[k] = static_cast<float>(y);
         }
         ch.band[0] = ch.low[0];
 #if defined(_MSC_VER)
@@ -1792,6 +1863,23 @@ muse_perceptual::Parameters strongParams(int mode = 2) {
 int main() {
     using namespace muse_perceptual;
     std::cout << "AVX1 runtime dispatch: " << (cpuSupportsAvx() ? "available" : "baseline fallback") << '\n';
+    {
+        FilterCoefficients invalidFilters{};
+        invalidFilters.sampleRate = 48000.0;
+        invalidFilters.b0[0] = 1.0;
+        invalidFilters.a1[0] = -2.0;
+        invalidFilters.a2[0] = 1.0;
+        std::array<float, kMaxBands> gains{};
+        gains.fill(1.0f);
+        gains[1] = 0.0f;
+        const ResponsePeak response = measureMaximumResponseRange(
+            invalidFilters, 2, gains, 0, kPredictionFrequencyPoints + 1);
+        bool usedGlobalFallback = false;
+        const bool constrained = constrainGainProfile(
+            invalidFilters, 2, gains, usedGlobalFallback);
+        check(!isFiniteResponsePeak(response) && !constrained,
+              "non-finite response samples fail the anti-boost guard closed");
+    }
     if (cpuSupportsAvx()) {
         std::array<float, 10> edgeBands = {
             std::numeric_limits<float>::quiet_NaN(),
@@ -2112,6 +2200,58 @@ int main() {
               "dense response scan evaluates gain profiles at every supported resolution");
         check(correctedProfilesBounded,
               "preemptive correction constrains alternating, smooth-notch and narrow-notch profiles");
+    }
+
+    {
+        auto highRate = makeTestEngine();
+        const bool prepared = highRate && highRate->prepare(768000.0);
+        check(prepared, "double-precision filter bank prepares at 768 kHz");
+        if (prepared) {
+            std::array<float, kMaxBands> profile{};
+            profile.fill(1.0f);
+            for (int i = 0; i < 32; ++i)
+                profile[static_cast<std::size_t>(i)] = (i & 1) ? 0.25f : 1.0f;
+            const double predictedBefore =
+                highRate->maxReconstructionResponseForMode(0, profile);
+            const double before = highRate->maxReconstructionResponseForModeReference(
+                0, profile, 65536);
+            bool usedGlobalFallback = false;
+            const bool constrained = highRate->constrainGainProfileForMode(
+                0, profile, usedGlobalFallback);
+            const double after = highRate->maxReconstructionResponseForModeReference(
+                0, profile, 65536);
+            check(std::isfinite(predictedBefore) &&
+                  std::abs(predictedBefore - before) < 1.0e-4 &&
+                  before > kPredictionCeiling && constrained && profile[0] < 1.0f &&
+                  std::isfinite(after) && after <= kPredictionCeiling,
+                  "log-frequency guard catches the 768 kHz low-frequency false-safe");
+
+            Parameters runtimeParameters;
+            runtimeParameters.amount = 0.0;
+            runtimeParameters.resolutionMode = 0;
+            highRate->setParameters(runtimeParameters);
+            bool finiteRender = true;
+            double renderPeak = 0.0;
+            constexpr std::size_t renderSamples = 76800;
+            for (std::size_t n = 0; n < renderSamples; ++n) {
+                const float input = static_cast<float>(
+                    0.25 * std::sin(2.0 * kPi * 20.0 *
+                                    static_cast<double>(n) / 768000.0));
+                float outputLeft = 0.0f, outputRight = 0.0f;
+                highRate->processStereo(input, input, outputLeft, outputRight);
+                finiteRender = finiteRender && std::isfinite(outputLeft) &&
+                               std::isfinite(outputRight);
+                renderPeak = std::max(renderPeak,
+                    std::max(std::abs(static_cast<double>(outputLeft)),
+                             std::abs(static_cast<double>(outputRight))));
+            }
+            check(finiteRender && renderPeak < 1.0,
+                  "768 kHz runtime filters remain finite on a low-frequency render");
+        }
+
+        auto fractionalRate = makeTestEngine();
+        check(fractionalRate && fractionalRate->prepare(705600.0),
+              "stable filter bank prepares at 705.6 kHz");
     }
 
     auto switching = makeTestEngine();
