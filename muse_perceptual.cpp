@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <immintrin.h>
+#include <limits>
 
 extern "C" void muse_avx_make_bands(
     int splitCount, int bandCount, float input,
@@ -56,19 +57,15 @@ extern "C" void muse_avx_update_powers(
     for (; i + 8 <= bandCount; i += 8) {
         const __m256 b = _mm256_loadu_ps(bands + i);
         const __m256 oldPower = _mm256_loadu_ps(power + i);
-        const __m256 orderedBand = _mm256_cmp_ps(b, b, _CMP_ORD_Q);
-        const __m256 orderedPower = _mm256_cmp_ps(oldPower, oldPower, _CMP_ORD_Q);
-        __m256 p = _mm256_mul_ps(b, b);
-        p = _mm256_and_ps(p, orderedBand);
-        const __m256 finiteOldPower = _mm256_and_ps(
-            _mm256_max_ps(oldPower, zero), orderedPower);
-        const __m256 mask = _mm256_cmp_ps(p, finiteOldPower, _CMP_GT_OQ);
+        const __m256 p = _mm256_mul_ps(b, b);
+        const __m256 mask = _mm256_cmp_ps(p, oldPower, _CMP_GT_OQ);
         const __m256 alpha = _mm256_blendv_ps(release, attack, mask);
-        __m256 next = _mm256_add_ps(finiteOldPower,
-            _mm256_mul_ps(alpha, _mm256_sub_ps(p, finiteOldPower)));
-        const __m256 ordered = _mm256_cmp_ps(next, next, _CMP_ORD_Q);
-        next = _mm256_and_ps(next, ordered);
-        next = _mm256_max_ps(next, zero);
+        __m256 next = _mm256_add_ps(oldPower,
+            _mm256_mul_ps(alpha, _mm256_sub_ps(p, oldPower)));
+        const __m256 nonNegative = _mm256_cmp_ps(next, zero, _CMP_GE_OQ);
+        const __m256 finite = _mm256_cmp_ps(
+            next, _mm256_set1_ps(std::numeric_limits<float>::max()), _CMP_LE_OQ);
+        next = _mm256_and_ps(next, _mm256_and_ps(nonNegative, finite));
         _mm256_storeu_ps(power + i, next);
     }
     for (; i < bandCount; ++i) {
@@ -1795,6 +1792,45 @@ muse_perceptual::Parameters strongParams(int mode = 2) {
 int main() {
     using namespace muse_perceptual;
     std::cout << "AVX1 runtime dispatch: " << (cpuSupportsAvx() ? "available" : "baseline fallback") << '\n';
+    if (cpuSupportsAvx()) {
+        std::array<float, 10> edgeBands = {
+            std::numeric_limits<float>::quiet_NaN(),
+            std::numeric_limits<float>::infinity(),
+            -std::numeric_limits<float>::infinity(),
+            std::numeric_limits<float>::max(),
+            0.5f, -0.5f, 0.25f, 1.0f,
+            std::numeric_limits<float>::infinity(),
+            std::numeric_limits<float>::quiet_NaN()
+        };
+        std::array<float, 10> edgePower = {
+            0.5f, 0.25f, 0.75f, 0.0f,
+            std::numeric_limits<float>::infinity(),
+            -std::numeric_limits<float>::infinity(),
+            -0.5f, std::numeric_limits<float>::max(),
+            0.5f, 0.5f
+        };
+        auto expectedPower = edgePower;
+        constexpr float attack = 0.5f;
+        constexpr float release = 0.25f;
+        for (std::size_t i = 0; i < edgeBands.size(); ++i) {
+            const float p = edgeBands[i] * edgeBands[i];
+            const float alpha = p > expectedPower[i] ? attack : release;
+            const float next = expectedPower[i] + alpha * (p - expectedPower[i]);
+            expectedPower[i] = std::isfinite(next) && next >= 0.0f ? next : 0.0f;
+        }
+        muse_avx_update_powers(static_cast<int>(edgeBands.size()), edgeBands.data(),
+                               edgePower.data(), attack, release);
+        bool avxPowerMatchesScalar = true;
+        for (std::size_t i = 0; i < edgePower.size(); ++i) {
+            const double tolerance = 1.0e-6 *
+                std::max(1.0, std::abs(static_cast<double>(expectedPower[i])));
+            avxPowerMatchesScalar = avxPowerMatchesScalar &&
+                std::isfinite(edgePower[i]) && edgePower[i] >= 0.0f &&
+                std::abs(static_cast<double>(edgePower[i]) - expectedPower[i]) <= tolerance;
+        }
+        check(avxPowerMatchesScalar,
+              "AVX power tracking matches scalar recovery for NaN, infinity and overflow");
+    }
 #if MUSE_HAS_MXCSR
     {
         const unsigned int originalMxcsr = _mm_getcsr();
