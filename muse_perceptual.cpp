@@ -1,5 +1,5 @@
 /*
- * MUSE Perceptual Focus v1.4.5 (silence-aware DSP gate, FTZ/DAZ, selectable AVX1, parallel workers, predictive anti-boost guard)
+ * MUSE Perceptual Focus v1.4.6 (silence-aware DSP gate, FTZ/DAZ, selectable AVX1, parallel workers, predictive anti-boost guard)
  * Real-time, subtractive, preference-guided self-masking processor.
  * Build the baseline source normally. Compile this same file once more with
  * /DMUSE_AVX_KERNEL /arch:AVX to produce the optional AVX1 kernel object.
@@ -56,11 +56,16 @@ extern "C" void muse_avx_update_powers(
     for (; i + 8 <= bandCount; i += 8) {
         const __m256 b = _mm256_loadu_ps(bands + i);
         const __m256 oldPower = _mm256_loadu_ps(power + i);
-        const __m256 p = _mm256_mul_ps(b, b);
-        const __m256 mask = _mm256_cmp_ps(p, oldPower, _CMP_GT_OQ);
+        const __m256 orderedBand = _mm256_cmp_ps(b, b, _CMP_ORD_Q);
+        const __m256 orderedPower = _mm256_cmp_ps(oldPower, oldPower, _CMP_ORD_Q);
+        __m256 p = _mm256_mul_ps(b, b);
+        p = _mm256_and_ps(p, orderedBand);
+        const __m256 finiteOldPower = _mm256_and_ps(
+            _mm256_max_ps(oldPower, zero), orderedPower);
+        const __m256 mask = _mm256_cmp_ps(p, finiteOldPower, _CMP_GT_OQ);
         const __m256 alpha = _mm256_blendv_ps(release, attack, mask);
-        __m256 next = _mm256_add_ps(oldPower,
-            _mm256_mul_ps(alpha, _mm256_sub_ps(p, oldPower)));
+        __m256 next = _mm256_add_ps(finiteOldPower,
+            _mm256_mul_ps(alpha, _mm256_sub_ps(p, finiteOldPower)));
         const __m256 ordered = _mm256_cmp_ps(next, next, _CMP_ORD_Q);
         next = _mm256_and_ps(next, ordered);
         next = _mm256_max_ps(next, zero);
